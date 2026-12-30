@@ -32,7 +32,7 @@ jobs:
       client: ${{ steps.diff.outputs.client }}
       client_version: ${{ steps.diff.outputs.client_version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0 # full history + tags: needed to find the previous release tag
       - id: diff
@@ -70,7 +70,7 @@ jobs:
       matrix:
         include:
           - target: macos
-            runner: macos-15 # Apple Silicon: host build, no Docker
+            runner: macos-latest # Apple Silicon (macOS 26+): host build, no Docker
             platdir: darwin-arm64
           - target: linux-amd64
             runner: ubuntu-latest # Docker preinstalled
@@ -80,12 +80,12 @@ jobs:
             platdir: linux-arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - run: bash nteedb-js/capi/build.sh ${{ matrix.target }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: prebuilds-${{ matrix.platdir }}
           path: nteedb-js/prebuilds/${{ matrix.platdir }}/
@@ -98,23 +98,23 @@ jobs:
       run:
         working-directory: nteedb-js
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
           cache: npm
           cache-dependency-path: nteedb-js/package-lock.json
       # Replace the committed prebuilds with the freshly built ones.
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: prebuilds-darwin-arm64
           path: nteedb-js/prebuilds/darwin-arm64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: prebuilds-linux-amd64
           path: nteedb-js/prebuilds/linux-amd64
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: prebuilds-linux-arm64
           path: nteedb-js/prebuilds/linux-arm64
@@ -137,14 +137,14 @@ jobs:
       run:
         working-directory: nteedb-client-js
     steps:
-      - uses: actions/checkout@v4 # full repo: tests build ./nteedb-server
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7 # full repo: tests build ./nteedb-server
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
           cache: npm
           cache-dependency-path: nteedb-client-js/package-lock.json
-      - uses: actions/setup-go@v5 # tests build and spawn the real server
+      - uses: actions/setup-go@v7 # tests build and spawn the real server
         with:
           go-version-file: go.mod
       - run: npm ci

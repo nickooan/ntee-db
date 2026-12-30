@@ -29,8 +29,12 @@ build_macos() {
   goarch="$(go env GOARCH)"
   dir="$OUT_ROOT/darwin-${goarch}"
   mkdir -p "$dir"
-  echo "Building libnteedb.dylib for darwin-${goarch} (host) ..."
-  CGO_ENABLED=1 go build "${GO_BUILD_FLAGS[@]}" -o "$dir/libnteedb.dylib" .
+  local macos_min="${MACOSX_DEPLOYMENT_TARGET:-14.0}"
+  echo "Building libnteedb.dylib for darwin-${goarch} (host, macOS >= ${macos_min}) ..."
+  MACOSX_DEPLOYMENT_TARGET="$macos_min" \
+    CGO_CFLAGS="-mmacosx-version-min=${macos_min}" \
+    CGO_LDFLAGS="-mmacosx-version-min=${macos_min}" \
+    CGO_ENABLED=1 go build "${GO_BUILD_FLAGS[@]}" -o "$dir/libnteedb.dylib" .
   echo "→ $dir/libnteedb.dylib"
 }
 
