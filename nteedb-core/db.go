@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -119,10 +120,12 @@ type DB struct {
 	reapWG   sync.WaitGroup
 
 	// Secondary indexes (declared via Options.Indexes).
-	indexDefs   []IndexDef
-	secIndexes  map[string]*secIndex // name -> index
-	prospective map[string]bool      // indexes not yet back-filled over pre-existing records
-	dropped     map[string]ValueKind // soft-dropped indexes still lingering in records
+	indexDefs      []IndexDef
+	secIndexes     map[string]*secIndex // name -> index
+	hasCappedIndex bool                 // true if any declared index has MaxPerValue > 0
+	blobSizesKnown bool                 // true when pk.liveBlobBytes reflects every live blob
+	prospective    map[string]bool      // indexes not yet back-filled over pre-existing records
+	dropped        map[string]ValueKind // soft-dropped indexes still lingering in records
 }
 
 // reapReq identifies one expired entry observed by a read: the key plus the
@@ -180,6 +183,9 @@ func Open(opts Options) (*DB, error) {
 			return nil, fmt.Errorf("nteedb: duplicate index name %q", def.Name)
 		}
 		db.secIndexes[def.Name] = newSecIndex(def)
+		if def.MaxPerValue > 0 {
+			db.hasCappedIndex = true
+		}
 	}
 
 	// Rebuild the index: load the hint (if any) and replay only the log tail
@@ -246,26 +252,33 @@ func Open(opts Options) (*DB, error) {
 }
 
 // load rebuilds the in-memory index. It uses the hint file as a fast path —
-// loading its (sorted) entries and replaying only the log tail past the hint's
-// watermark — and falls back to a full scan if the hint is missing, corrupt, or
-// claims to cover more than the log actually contains.
+// streaming its (sorted) entries directly into pk/secIndexes and replaying
+// only the log tail past the hint's watermark — and falls back to a full scan
+// if the hint is missing, corrupt, or claims to cover more than the log
+// actually contains.
 func (db *DB) load() error {
 	from := int64(0)
-	if entries, covers, ok := loadIndexHint(db.hintPath); ok {
-		if info, err := os.Stat(db.mainPath); err == nil && covers <= info.Size() {
-			// Rebuild both the primary index and the secondary indexes from the
-			// hint snapshot (entries are already sorted by key, so pk.load takes
-			// the btree's fast bulk path).
-			db.pk = newPkIndex()
-			for _, he := range entries {
-				db.pk.load(pkEntry{key: he.Key, off: he.Off, n: he.N, ix: he.IX, exp: he.Exp})
-				if len(he.IX) > 0 {
-					db.insertSec(he.Key, he.IX)
-				}
+	db.blobSizesKnown = true
+	if info, err := os.Stat(db.mainPath); err == nil {
+		db.pk = newPkIndex()
+		covers, hasBlobSize, ok := scanIndexHint(db.hintPath, info.Size(), func(he indexHintLine) bool {
+			db.pk.load(pkEntry{key: he.Key, off: he.Off, n: he.N, blobSize: he.BlobSize, ix: he.IX, exp: he.Exp})
+			if len(he.IX) > 0 {
+				db.insertSec(he.Key, he.IX)
 			}
+			return true
+		})
+		if ok {
 			from = covers
+			db.blobSizesKnown = hasBlobSize
+		} else {
+			// Hint missing, corrupt, or ahead of the log: reset and full-scan.
+			db.pk = newPkIndex()
+			for _, si := range db.secIndexes {
+				si.clear()
+			}
+			db.blobSizesKnown = true
 		}
-		// Otherwise the hint is stale/ahead of the log: ignore it and full-scan.
 	}
 	return db.replayTail(from)
 }
@@ -296,12 +309,15 @@ func (db *DB) replayTail(from int64) error {
 			return errStopScan // dangling blob ref → start of the torn tail
 		}
 		if r.isTombstone() {
-			// Retract first: the retraction reads ix off the primary entry.
-			db.retractSec(r.Key)
-			db.pk.remove(r.Key)
+			if prev, ok := db.pk.removeEntry(r.Key); ok && len(prev.ix) > 0 {
+				db.retractSecEntries(r.Key, prev.ix)
+			}
 		} else {
-			db.pk.upsert(pkEntry{key: r.Key, off: off, n: n, exp: r.Exp})
-			db.refreshSec(r.Key, r.IX)
+			var blobSize int32
+			if r.Blob != nil {
+				blobSize = r.Blob.Size
+			}
+			db.applyRecordIndexes(r.Key, off, n, blobSize, r.IX, r.Exp)
 		}
 		return nil
 	})
@@ -385,7 +401,7 @@ func (db *DB) writeHint() error {
 	if err := db.main.flush(); err != nil {
 		return err
 	}
-	if err := writeIndexHint(db.hintPath, db.pk, db.main.size); err != nil {
+	if err := writeIndexHintWithBlobs(db.hintPath, db.pk, db.main.size, db.blobSizesKnown); err != nil {
 		return err
 	}
 	db.writes = 0
@@ -397,12 +413,13 @@ func (db *DB) writeHint() error {
 // tree — safe to iterate lock-free while the live tree keeps mutating — and
 // the ix maps it references are never mutated in place (see refreshSec).
 type hintSnapshot struct {
-	pk     *pkIndex
-	covers int64
-	gen    uint64
-	main   *mainLog
-	blobs  *blobStore
-	path   string
+	pk          *pkIndex
+	covers      int64
+	gen         uint64
+	main        *mainLog
+	blobs       *blobStore
+	path        string
+	hasBlobSize bool
 }
 
 // maybeWriteHint spawns a background hint rewrite once HintEveryN writes
@@ -422,12 +439,13 @@ func (db *DB) maybeWriteHint() {
 		return // one rewrite already in flight; coalesce
 	}
 	snap := hintSnapshot{
-		pk:     db.pk.copy(), // O(1) COW clone — no per-entry copying under the lock
-		covers: db.main.size,
-		gen:    db.hintGen.Load(),
-		main:   db.main,
-		blobs:  db.curBlobs(),
-		path:   db.hintPath,
+		pk:          db.pk.copy(), // O(1) COW clone — no per-entry copying under the lock
+		covers:      db.main.size,
+		gen:         db.hintGen.Load(),
+		main:        db.main,
+		blobs:       db.curBlobs(),
+		path:        db.hintPath,
+		hasBlobSize: db.blobSizesKnown,
 	}
 	db.writes = 0
 	db.hintWG.Add(1)
@@ -462,7 +480,7 @@ func (db *DB) writeHintAsync(snap hintSnapshot) {
 	if db.hintGen.Load() != snap.gen {
 		return
 	}
-	_ = writeIndexHint(snap.path, snap.pk, snap.covers)
+	_ = writeIndexHintWithBlobs(snap.path, snap.pk, snap.covers, snap.hasBlobSize)
 }
 
 // lockWrite acquires the exclusive lock for a mutation, waiting out any
@@ -536,18 +554,18 @@ func (db *DB) Get(key string) (value []byte, ok bool, err error) {
 	if !ok {
 		return nil, false, nil
 	}
-	rec, err := db.readRecord(e)
+	val, blob, err := db.readRecordValue(e)
 	if err != nil {
 		return nil, false, err
 	}
-	if rec.Blob != nil {
-		v, err := db.blobReadAt(rec.Blob)
+	if blob != nil {
+		v, err := db.blobReadAt(blob)
 		if err != nil {
 			return nil, false, err
 		}
 		return v, true, nil
 	}
-	return rec.Value, true, nil
+	return val, true, nil
 }
 
 // GetMany returns the values for keys, aligned to the input order: values[i] is
@@ -567,24 +585,37 @@ func (db *DB) GetMany(keys []string) (values [][]byte, found []bool, err error) 
 	}
 	values = make([][]byte, len(keys))
 	found = make([]bool, len(keys))
+	var scratch []byte
+	var now int64
+	nowSet := false
 	for i, key := range keys {
-		e, ok := db.pkGetLive(key)
+		e, ok := db.pk.get(key)
 		if !ok {
 			continue
 		}
-		rec, err := db.readRecord(e)
+		if e.exp != 0 {
+			if !nowSet {
+				now = nowMillis()
+				nowSet = true
+			}
+			if e.expiredAt(now) {
+				db.reapAsync(e)
+				continue
+			}
+		}
+		val, blob, err := db.readRecordValueWithBuf(e, &scratch)
 		if err != nil {
 			return nil, nil, err
 		}
-		if rec.Blob != nil {
-			v, err := db.blobReadAt(rec.Blob)
+		if blob != nil {
+			v, err := db.blobReadAt(blob)
 			if err != nil {
 				return nil, nil, err
 			}
 			values[i], found[i] = v, true
 			continue
 		}
-		values[i], found[i] = rec.Value, true
+		values[i], found[i] = val, true
 	}
 	return values, found, nil
 }
@@ -623,20 +654,15 @@ func (db *DB) Stats() Stats {
 // LiveBytes returns the total size of the live record lines in main.jsonl —
 // the size Compact would shrink the log to (blob contents not included).
 // Together with Stats().MainBytes it yields the dead-space ratio that
-// auto-compaction policies need: dead = MainBytes - LiveBytes. O(records):
-// walks the in-memory index; no I/O.
+// auto-compaction policies need: dead = MainBytes - LiveBytes. O(1): tracked
+// incrementally in the primary index; no I/O, no scans.
 func (db *DB) LiveBytes() int64 {
 	db.mu.RLock()
 	defer db.mu.RUnlock()
 	if db.closed {
 		return 0
 	}
-	var n int64
-	db.pk.scan(func(e pkEntry) bool {
-		n += int64(e.n)
-		return true
-	})
-	return n
+	return db.pk.liveBytes
 }
 
 // Has reports whether key is present without reading its value. Note the
@@ -670,9 +696,8 @@ func (db *DB) Delete(key string) error {
 }
 
 // deleteLocked appends a tombstone for key and removes it from the in-memory
-// indexes. Retraction must precede pk.remove: it reads ix off the pk entry.
-// Shared by Delete, MaxPerValue eviction, expired-counter cleanup, and the
-// TTL reaper.
+// indexes in a single primary-index deletion. Shared by Delete, MaxPerValue
+// eviction, expired-counter cleanup, and the TTL reaper.
 //
 // Locking: acquires nothing itself — db.mu (write) must already be held and
 // db.closed already checked by the caller.
@@ -680,8 +705,9 @@ func (db *DB) deleteLocked(key string) error {
 	if _, _, err := db.main.append(record{Key: key, Deleted: true}); err != nil {
 		return err
 	}
-	db.retractSec(key)
-	db.pk.remove(key)
+	if prev, ok := db.pk.removeEntry(key); ok && len(prev.ix) > 0 {
+		db.retractSecEntries(key, prev.ix)
+	}
 	db.writes++
 	return nil
 }
@@ -694,7 +720,7 @@ func (db *DB) pkGetLive(key string) (pkEntry, bool) {
 	if !ok {
 		return pkEntry{}, false
 	}
-	if e.expiredAt(nowMillis()) {
+	if e.exp != 0 && e.expiredAt(nowMillis()) {
 		db.reapAsync(e)
 		return pkEntry{}, false
 	}
@@ -776,16 +802,26 @@ func (db *DB) PrefixScan(prefix string) ([]string, error) {
 	if db.closed {
 		return nil, ErrClosed
 	}
-	es := db.pk.prefix(prefix)
-	now := nowMillis()
-	keys := make([]string, 0, len(es))
-	for _, e := range es {
-		if e.expiredAt(now) {
-			db.reapAsync(e)
-			continue
+	var keys []string
+	var now int64
+	nowSet := false
+	db.pk.ascendFrom(prefix, func(e pkEntry) bool {
+		if !strings.HasPrefix(e.key, prefix) {
+			return false
+		}
+		if e.exp != 0 {
+			if !nowSet {
+				now = nowMillis()
+				nowSet = true
+			}
+			if e.expiredAt(now) {
+				db.reapAsync(e)
+				return true
+			}
 		}
 		keys = append(keys, e.key)
-	}
+		return true
+	})
 	return keys, nil
 }
 
@@ -799,6 +835,58 @@ func (db *DB) blobReadAt(ref *blobRef) ([]byte, error) {
 		return nil, fmt.Errorf("nteedb: blob generation %d missing (ref off=%d size=%d)", ref.Gen, ref.Off, ref.Size)
 	}
 	return bs.readAt(*ref)
+}
+
+// readBufPool recycles pread scratch buffers for records larger than the stack
+// fast-path threshold (512 B) so concurrent Gets avoid heap churn.
+var readBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4096)
+		return &b
+	},
+}
+
+const maxPooledReadBuf = 128 << 10
+
+// readRecordValue reads only the value (or blob ref) for e from the main log,
+// recycling the pread scratch buffer via readBufPool to avoid per-Get heap churn.
+func (db *DB) readRecordValue(e pkEntry) ([]byte, *blobRef, error) {
+	bp := readBufPool.Get().(*[]byte)
+	buf := *bp
+	if cap(buf) < int(e.n) {
+		buf = make([]byte, e.n)
+	} else {
+		buf = buf[:e.n]
+	}
+	_, err := db.reader.ReadAt(buf, e.off)
+	if err != nil {
+		if cap(buf) <= maxPooledReadBuf {
+			*bp = buf[:0]
+			readBufPool.Put(bp)
+		}
+		return nil, nil, err
+	}
+	val, blob, err := unmarshalRecordValue(bytes.TrimSuffix(buf, []byte{'\n'}))
+	if cap(buf) <= maxPooledReadBuf {
+		*bp = buf[:0]
+		readBufPool.Put(bp)
+	}
+	return val, blob, err
+}
+
+// readRecordValueWithBuf reads the value (or blob ref) for e reusing *scratch.
+func (db *DB) readRecordValueWithBuf(e pkEntry, scratch *[]byte) ([]byte, *blobRef, error) {
+	buf := *scratch
+	if cap(buf) < int(e.n) {
+		buf = make([]byte, e.n)
+	} else {
+		buf = buf[:e.n]
+	}
+	*scratch = buf
+	if _, err := db.reader.ReadAt(buf, e.off); err != nil {
+		return nil, nil, err
+	}
+	return unmarshalRecordValue(bytes.TrimSuffix(buf, []byte{'\n'}))
 }
 
 // readRecord reads and decodes the record located by e from the main log.

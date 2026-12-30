@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"os"
+	"strconv"
 )
 
 // indexHintFormatVersion is checked with strict equality on load. v2 added
@@ -16,19 +17,21 @@ const indexHintFormatVersion = 2
 // snapshot of the in-memory indexes (main.jsonl.hint), a pure fast-boot
 // optimization and never the source of truth.
 type indexHintMeta struct {
-	Version int   `json:"v"`
-	Covers  int64 `json:"covers"` // main.jsonl is indexed up to this byte offset
+	Version     int   `json:"v"`
+	Covers      int64 `json:"covers"`       // main.jsonl is indexed up to this byte offset
+	HasBlobSize bool  `json:"bs,omitempty"` // true when per-entry blob sizes were recorded
 }
 
 // indexHintLine is one index entry in the index-hint file (sorted by key). IX
 // carries the key's secondary index values so both the primary and secondary
 // indexes can be rebuilt from the hint alone, without scanning the main log.
 type indexHintLine struct {
-	Key string         `json:"k"`
-	Off int64          `json:"o"`
-	N   int32          `json:"n"`
-	IX  map[string]any `json:"ix,omitempty"`
-	Exp int64          `json:"e,omitempty"` // unix-ms expiry; 0 = no TTL
+	Key      string         `json:"k"`
+	Off      int64          `json:"o"`
+	N        int32          `json:"n"`
+	BlobSize int32          `json:"bs,omitempty"` // blob byte size; 0 = inline
+	IX       map[string]any `json:"ix,omitempty"`
+	Exp      int64          `json:"e,omitempty"` // unix-ms expiry; 0 = no TTL
 }
 
 // writeIndexHint atomically writes the index entries (in sorted order) plus
@@ -37,6 +40,10 @@ type indexHintLine struct {
 // (sync checkpoints, under db.mu) or the background writer's COW clone; each
 // entry carries its own ix values.
 func writeIndexHint(path string, pk *pkIndex, covers int64) (err error) {
+	return writeIndexHintWithBlobs(path, pk, covers, true)
+}
+
+func writeIndexHintWithBlobs(path string, pk *pkIndex, covers int64, hasBlobSize bool) (err error) {
 	tmp := path + ".tmp"
 	f, err := os.Create(tmp)
 	if err != nil {
@@ -49,13 +56,31 @@ func writeIndexHint(path string, pk *pkIndex, covers int64) (err error) {
 		}
 	}()
 
-	w := bufio.NewWriter(f)
-	if err = encodeJSONLine(w, indexHintMeta{Version: indexHintFormatVersion, Covers: covers}); err != nil {
+	w := bufio.NewWriterSize(f, 64<<10)
+	buf := make([]byte, 0, 256)
+	buf = append(buf, `{"v":`...)
+	buf = strconv.AppendInt(buf, indexHintFormatVersion, 10)
+	buf = append(buf, `,"covers":`...)
+	buf = strconv.AppendInt(buf, covers, 10)
+	if hasBlobSize {
+		buf = append(buf, `,"bs":true`...)
+	}
+	buf = append(buf, "}\n"...)
+	if _, err = w.Write(buf); err != nil {
 		return err
 	}
+
 	pk.scan(func(e pkEntry) bool { // ascending key order
-		err = encodeJSONLine(w, indexHintLine{Key: e.key, Off: e.off, N: e.n, IX: e.ix, Exp: e.exp})
-		return err == nil
+		buf = buf[:0]
+		buf, err = appendHintLineJSON(buf, e)
+		if err != nil {
+			return false
+		}
+		buf = append(buf, '\n')
+		if _, err = w.Write(buf); err != nil {
+			return false
+		}
+		return true
 	})
 	if err != nil {
 		return err
@@ -72,25 +97,40 @@ func writeIndexHint(path string, pk *pkIndex, covers int64) (err error) {
 	return os.Rename(tmp, path)
 }
 
-func encodeJSONLine(w *bufio.Writer, v any) error {
-	b, err := json.Marshal(v)
-	if err != nil {
-		return err
+func appendHintLineJSON(dst []byte, e pkEntry) ([]byte, error) {
+	dst = append(dst, `{"k":`...)
+	dst = appendJSONString(dst, e.key)
+	dst = append(dst, `,"o":`...)
+	dst = strconv.AppendInt(dst, e.off, 10)
+	dst = append(dst, `,"n":`...)
+	dst = strconv.AppendInt(dst, int64(e.n), 10)
+	if e.blobSize != 0 {
+		dst = append(dst, `,"bs":`...)
+		dst = strconv.AppendInt(dst, int64(e.blobSize), 10)
 	}
-	if _, err := w.Write(b); err != nil {
-		return err
+	if len(e.ix) > 0 {
+		var err error
+		dst = append(dst, `,"ix":`...)
+		dst, err = appendIXJSON(dst, e.ix)
+		if err != nil {
+			return nil, err
+		}
 	}
-	return w.WriteByte('\n')
+	if e.exp != 0 {
+		dst = append(dst, `,"e":`...)
+		dst = strconv.AppendInt(dst, e.exp, 10)
+	}
+	dst = append(dst, '}')
+	return dst, nil
 }
 
-// loadIndexHint reads an index-hint file and returns its entries (sorted by
-// key) and the covers watermark. ok is false if the hint is missing or
-// unparseable, in which case the caller should fall back to a full log scan —
-// the hint is a pure optimization, never the source of truth.
-func loadIndexHint(path string) (entries []indexHintLine, covers int64, ok bool) {
+// scanIndexHint streams an index-hint file to fn without materializing all
+// entries in a slice. If maxCovers >= 0 and the hint claims to cover more than
+// maxCovers bytes, scanIndexHint stops immediately after the header line.
+func scanIndexHint(path string, maxCovers int64, fn func(indexHintLine) bool) (covers int64, hasBlobSize bool, ok bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0, false
+		return 0, false, false
 	}
 	defer f.Close()
 
@@ -98,22 +138,201 @@ func loadIndexHint(path string) (entries []indexHintLine, covers int64, ok bool)
 	sc.Buffer(make([]byte, 0, 64<<10), 16<<20) // allow long lines
 
 	if !sc.Scan() {
-		return nil, 0, false // no meta line
+		return 0, false, false // no meta line
 	}
 	var meta indexHintMeta
 	if json.Unmarshal(sc.Bytes(), &meta) != nil || meta.Version != indexHintFormatVersion {
-		return nil, 0, false
+		return 0, false, false
+	}
+	if maxCovers >= 0 && meta.Covers > maxCovers {
+		return 0, false, false
 	}
 
 	for sc.Scan() {
 		var hl indexHintLine
-		if json.Unmarshal(sc.Bytes(), &hl) != nil {
-			return nil, 0, false
+		if !parseHintLineFast(sc.Bytes(), &hl) {
+			hl = indexHintLine{}
+			if json.Unmarshal(sc.Bytes(), &hl) != nil {
+				return 0, false, false
+			}
 		}
-		entries = append(entries, hl)
+		if !fn(hl) {
+			return 0, false, false
+		}
 	}
 	if sc.Err() != nil {
+		return 0, false, false
+	}
+	return meta.Covers, meta.HasBlobSize, true
+}
+
+// parseHintLineFast decodes a compact indexHintLine without encoding/json
+// reflection. Falls back (returns false) on \u escapes, complex ix values, or
+// non-compact formatting.
+func parseHintLineFast(b []byte, hl *indexHintLine) bool {
+	n := len(b)
+	if n < 2 || b[0] != '{' || b[n-1] != '}' {
+		return false
+	}
+	i := 1
+	for i < n-1 {
+		if b[i] != '"' {
+			return false
+		}
+		kEnd, kEsc, ok := scanJSONString(b, i)
+		if !ok || kEsc || kEnd+1 >= n || b[kEnd+1] != ':' {
+			return false
+		}
+		key := b[i+1 : kEnd]
+		i = kEnd + 2
+		if i >= n {
+			return false
+		}
+		switch string(key) {
+		case "k":
+			if b[i] != '"' {
+				return false
+			}
+			vEnd, vEsc, ok := scanJSONString(b, i)
+			if !ok {
+				return false
+			}
+			if !vEsc {
+				hl.Key = string(b[i+1 : vEnd])
+			} else {
+				ub, uok := unescapeJSONStringBytes(b[i+1 : vEnd])
+				if !uok {
+					return false
+				}
+				hl.Key = string(ub)
+			}
+			i = vEnd + 1
+		case "o":
+			v, nextI, ok := parseJSONInt64(b, i)
+			if !ok {
+				return false
+			}
+			hl.Off = v
+			i = nextI
+		case "n":
+			v, nextI, ok := parseJSONInt64(b, i)
+			if !ok {
+				return false
+			}
+			hl.N = int32(v)
+			i = nextI
+		case "bs":
+			v, nextI, ok := parseJSONInt64(b, i)
+			if !ok {
+				return false
+			}
+			hl.BlobSize = int32(v)
+			i = nextI
+		case "e":
+			v, nextI, ok := parseJSONInt64(b, i)
+			if !ok {
+				return false
+			}
+			hl.Exp = v
+			i = nextI
+		case "ix":
+			ix, nextI, ok := parseHintIXFast(b, i)
+			if !ok {
+				return false
+			}
+			hl.IX = ix
+			i = nextI
+		default:
+			nextI, ok := skipJSONValue(b, i)
+			if !ok {
+				return false
+			}
+			i = nextI
+		}
+		if i < n-1 {
+			if b[i] != ',' {
+				return false
+			}
+			i++
+		}
+	}
+	return i == n-1
+}
+
+// parseHintIXFast parses a flat JSON object of string/number index values.
+func parseHintIXFast(b []byte, i int) (map[string]any, int, bool) {
+	n := len(b)
+	if i >= n || b[i] != '{' {
 		return nil, 0, false
 	}
-	return entries, meta.Covers, true
+	i++
+	if i < n && b[i] == '}' {
+		return nil, i + 1, true
+	}
+	out := make(map[string]any, 2)
+	for i < n {
+		if b[i] != '"' {
+			return nil, 0, false
+		}
+		kEnd, kEsc, ok := scanJSONString(b, i)
+		if !ok || kEsc || kEnd+1 >= n || b[kEnd+1] != ':' {
+			return nil, 0, false
+		}
+		name := string(b[i+1 : kEnd])
+		i = kEnd + 2
+		if i >= n {
+			return nil, 0, false
+		}
+		if b[i] == '"' {
+			vEnd, vEsc, ok := scanJSONString(b, i)
+			if !ok {
+				return nil, 0, false
+			}
+			if !vEsc {
+				out[name] = string(b[i+1 : vEnd])
+			} else {
+				ub, uok := unescapeJSONStringBytes(b[i+1 : vEnd])
+				if !uok {
+					return nil, 0, false
+				}
+				out[name] = string(ub)
+			}
+			i = vEnd + 1
+		} else {
+			endI, ok := skipJSONValue(b, i)
+			if !ok {
+				return nil, 0, false
+			}
+			f, err := strconv.ParseFloat(string(b[i:endI]), 64)
+			if err != nil {
+				return nil, 0, false
+			}
+			out[name] = f
+			i = endI
+		}
+		if i < n && b[i] == ',' {
+			i++
+			continue
+		}
+		if i < n && b[i] == '}' {
+			return out, i + 1, true
+		}
+		return nil, 0, false
+	}
+	return nil, 0, false
+}
+
+// loadIndexHint reads an index-hint file and returns its entries (sorted by
+// key) and the covers watermark. ok is false if the hint is missing or
+// unparseable, in which case the caller should fall back to a full log scan —
+// the hint is a pure optimization, never the source of truth.
+func loadIndexHint(path string) (entries []indexHintLine, covers int64, ok bool) {
+	covers, _, ok = scanIndexHint(path, -1, func(hl indexHintLine) bool {
+		entries = append(entries, hl)
+		return true
+	})
+	if !ok {
+		return nil, 0, false
+	}
+	return entries, covers, true
 }

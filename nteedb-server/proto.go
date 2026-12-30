@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 )
 
@@ -24,8 +25,8 @@ var (
 	errBadDataEnd  = errors.New("protocol: data block not terminated by newline")
 )
 
-// readLine reads one command line, tolerating \r\n or \n. The returned slice
-// is only valid until the next read on r (it aliases the bufio buffer).
+// readLine reads one command line bounded by r's buffer size, tolerating \r\n
+// or \n. The returned slice is only valid until the next read on r.
 func readLine(r *bufio.Reader) ([]byte, error) {
 	line, err := r.ReadSlice('\n')
 	if errors.Is(err, bufio.ErrBufferFull) {
@@ -37,6 +38,45 @@ func readLine(r *bufio.Reader) ([]byte, error) {
 	line = line[:len(line)-1] // strip \n
 	line = bytes.TrimSuffix(line, []byte{'\r'})
 	return line, nil
+}
+
+// readLineLimit reads one command line up to maxLen bytes (including the
+// trailing newline), allowing a small per-connection bufio.Reader (e.g. 8 KiB)
+// while still accepting longer inline lines up to maxLen.
+func readLineLimit(r *bufio.Reader, maxLen int) ([]byte, error) {
+	frag, err := r.ReadSlice('\n')
+	if err == nil {
+		if len(frag) > maxLen {
+			return nil, errLineTooLong
+		}
+		frag = frag[:len(frag)-1]
+		return bytes.TrimSuffix(frag, []byte{'\r'}), nil
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return nil, err
+	}
+	if len(frag) >= maxLen {
+		return nil, errLineTooLong
+	}
+	acc := make([]byte, len(frag), min(len(frag)*2, maxLen))
+	copy(acc, frag)
+	for {
+		frag, err = r.ReadSlice('\n')
+		if len(acc)+len(frag) > maxLen {
+			return nil, errLineTooLong
+		}
+		acc = append(acc, frag...)
+		if err == nil {
+			acc = acc[:len(acc)-1]
+			return bytes.TrimSuffix(acc, []byte{'\r'}), nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			return nil, err
+		}
+		if len(acc) >= maxLen {
+			return nil, errLineTooLong
+		}
+	}
 }
 
 // readData reads an n-byte raw data block plus its trailing newline.
@@ -64,14 +104,53 @@ func readData(r *bufio.Reader, n, max int) ([]byte, error) {
 	return buf, nil
 }
 
-// splitCommand tokenizes a command line into (command, args). The command is
-// lower-cased; args keep their case.
+func isASCIISpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\v' || b == '\f' || b == '\r' || b == '\n'
+}
+
+// splitCommand tokenizes a command line into (command, args) directly over the
+// byte slice without copying an entire inline put payload into a string. For
+// "put", tokenization stops after at most 3 args (enough to distinguish
+// length-prefixed `put <pk> <nbytes>` from inline `put <pk> <rest>`).
 func splitCommand(line []byte) (string, []string) {
-	fields := strings.Fields(string(line))
-	if len(fields) == 0 {
+	n := len(line)
+	i := 0
+	for i < n && isASCIISpace(line[i]) {
+		i++
+	}
+	if i >= n {
 		return "", nil
 	}
-	return strings.ToLower(fields[0]), fields[1:]
+	start := i
+	for i < n && !isASCIISpace(line[i]) {
+		i++
+	}
+	cmd := strings.ToLower(string(line[start:i]))
+
+	maxArgs := -1
+	if cmd == "put" {
+		// put only inspects len(args) < 2, len(args) == 2, and args[0..1];
+		// capping at 3 avoids splitting large inline JSON payloads.
+		maxArgs = 3
+	}
+	var args []string
+	for i < n {
+		for i < n && isASCIISpace(line[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start = i
+		for i < n && !isASCIISpace(line[i]) {
+			i++
+		}
+		args = append(args, string(line[start:i]))
+		if maxArgs > 0 && len(args) == maxArgs {
+			break
+		}
+	}
+	return cmd, args
 }
 
 // restAfterTokens returns the remainder of line after the first n
@@ -111,6 +190,18 @@ type envelope struct {
 	Err    string `json:"err,omitempty"`
 }
 
+var (
+	respOKTrue      = []byte("{\"ok\":true,\"result\":true}\n")
+	respOKFalse     = []byte("{\"ok\":true,\"result\":false}\n")
+	respOKPong      = []byte("{\"ok\":true,\"result\":\"pong\"}\n")
+	respFoundMiss   = []byte("{\"ok\":true,\"found\":false,\"result\":null}\n")
+	respFoundPrefix = []byte("{\"ok\":true,\"found\":true,\"result\":")
+	respBinPrefix   = []byte("{\"ok\":true,\"found\":true,\"result\":{\"bin\":true,\"base64\":\"")
+	respBinSuffix   = []byte("\"}}\n")
+	respIntPrefix   = []byte("{\"ok\":true,\"result\":")
+	respObjSuffix   = []byte("}\n")
+)
+
 func (rw respWriter) send(env envelope) error {
 	buf, err := json.Marshal(env)
 	if err != nil {
@@ -122,6 +213,68 @@ func (rw respWriter) send(env envelope) error {
 		return err
 	}
 	return rw.w.WriteByte('\n')
+}
+
+func (rw respWriter) okTrue() error {
+	_, err := rw.w.Write(respOKTrue)
+	return err
+}
+
+func (rw respWriter) okBool(v bool) error {
+	if v {
+		_, err := rw.w.Write(respOKTrue)
+		return err
+	}
+	_, err := rw.w.Write(respOKFalse)
+	return err
+}
+
+func (rw respWriter) okPong() error {
+	_, err := rw.w.Write(respOKPong)
+	return err
+}
+
+func (rw respWriter) okInt64(v int64) error {
+	var buf [48]byte
+	b := append(buf[:0], respIntPrefix...)
+	b = strconv.AppendInt(b, v, 10)
+	b = append(b, respObjSuffix...)
+	_, err := rw.w.Write(b)
+	return err
+}
+
+func (rw respWriter) foundMiss() error {
+	_, err := rw.w.Write(respFoundMiss)
+	return err
+}
+
+// foundValue writes a found get response directly to rw.w without double JSON
+// validation or intermediate envelope marshaling on compact JSON payloads.
+func (rw respWriter) foundValue(value []byte) error {
+	if json.Valid(value) {
+		if bytes.IndexByte(value, '\n') < 0 && bytes.IndexByte(value, '\r') < 0 {
+			if _, err := rw.w.Write(respFoundPrefix); err != nil {
+				return err
+			}
+			if _, err := rw.w.Write(value); err != nil {
+				return err
+			}
+			_, err := rw.w.Write(respObjSuffix)
+			return err
+		}
+		// Multi-line pretty JSON: let json.Marshal compact newlines so the
+		// response stays a single line.
+		return rw.found(true, json.RawMessage(value))
+	}
+	if _, err := rw.w.Write(respBinPrefix); err != nil {
+		return err
+	}
+	enc := base64.StdEncoding.EncodeToString(value)
+	if _, err := rw.w.WriteString(enc); err != nil {
+		return err
+	}
+	_, err := rw.w.Write(respBinSuffix)
+	return err
 }
 
 func (rw respWriter) ok(result any) error {

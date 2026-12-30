@@ -2,8 +2,6 @@
 // argument validation, response-value decoding, and the length-prefixed
 // write frames. No I/O here — everything is unit-testable without a server.
 
-const CRLF = Buffer.from("\r\n")
-
 /**
  * Normalize a user value for storage: a string or Buffer passes through
  * verbatim; undefined is a programming error; everything else (object,
@@ -72,11 +70,14 @@ export function decodeValue(parsed) {
  * the 1 MiB line limit).
  */
 export function buildPut(key, valueBuf) {
-  return Buffer.concat([
-    Buffer.from(`put ${key} ${valueBuf.length}\r\n`),
-    valueBuf,
-    CRLF,
-  ])
+  const header = `put ${key} ${valueBuf.length}\r\n`
+  const headerLen = Buffer.byteLength(header, "utf8")
+  const frame = Buffer.allocUnsafe(headerLen + valueBuf.length + 2)
+  frame.write(header, 0, headerLen, "utf8")
+  valueBuf.copy(frame, headerLen)
+  frame[headerLen + valueBuf.length] = 13 // \r
+  frame[headerLen + valueBuf.length + 1] = 10 // \n
+  return frame
 }
 
 /**
@@ -88,13 +89,21 @@ export function buildPut(key, valueBuf) {
  */
 export function buildPutx(key, ixBuf, valueBuf, ttlMs = 0) {
   const ttl = ttlMs > 0 ? ` ${ttlMs}` : ""
-  return Buffer.concat([
-    Buffer.from(`putx ${key} ${ixBuf.length} ${valueBuf.length}${ttl}\r\n`),
-    ixBuf,
-    CRLF,
-    valueBuf,
-    CRLF,
-  ])
+  const header = `putx ${key} ${ixBuf.length} ${valueBuf.length}${ttl}\r\n`
+  const headerLen = Buffer.byteLength(header, "utf8")
+  const frame = Buffer.allocUnsafe(
+    headerLen + ixBuf.length + 2 + valueBuf.length + 2,
+  )
+  let off = frame.write(header, 0, headerLen, "utf8")
+  ixBuf.copy(frame, off)
+  off += ixBuf.length
+  frame[off++] = 13
+  frame[off++] = 10
+  valueBuf.copy(frame, off)
+  off += valueBuf.length
+  frame[off++] = 13
+  frame[off++] = 10
+  return frame
 }
 
 /**
@@ -105,11 +114,14 @@ export function buildPutx(key, ixBuf, valueBuf, ttlMs = 0) {
  *   <value bytes>\r\n
  */
 export function buildPutex(key, ttlMs, valueBuf) {
-  return Buffer.concat([
-    Buffer.from(`putex ${key} ${ttlMs} ${valueBuf.length}\r\n`),
-    valueBuf,
-    CRLF,
-  ])
+  const header = `putex ${key} ${ttlMs} ${valueBuf.length}\r\n`
+  const headerLen = Buffer.byteLength(header, "utf8")
+  const frame = Buffer.allocUnsafe(headerLen + valueBuf.length + 2)
+  frame.write(header, 0, headerLen, "utf8")
+  valueBuf.copy(frame, headerLen)
+  frame[headerLen + valueBuf.length] = 13
+  frame[headerLen + valueBuf.length + 1] = 10
+  return frame
 }
 
 /**

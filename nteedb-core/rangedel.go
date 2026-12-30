@@ -49,7 +49,8 @@ func (db *DB) RemoveByPkGreater(cutoff string) (int, error) {
 
 // removePkEntries removes the given primary entries (snapshotted by the
 // caller — they must not alias live tree state), retracting their secondary
-// entries in one sweep per index and appending a tombstone per key.
+// entries directly via each entry's ix and appending tombstones in bounded
+// chunks.
 //
 // Locking: acquires nothing itself — db.mu must already be held by the
 // caller (RemoveByPkLess/RemoveByPkGreater take it via lockWrite).
@@ -58,31 +59,43 @@ func (db *DB) removePkEntries(doomed []pkEntry) (int, error) {
 		return 0, nil
 	}
 
-	// Append all tombstones first, before any in-memory change. A mid-loop
-	// append failure then leaves the in-memory indexes untouched, and the log
-	// (the source of truth) still converges on the next replay — matching
-	// Delete's append-then-mutate ordering.
+	// Append all tombstones first in bounded 64 KiB chunks, before any
+	// in-memory change. A mid-loop write failure then leaves the in-memory
+	// indexes untouched, and the log (the source of truth) still converges on
+	// the next replay — matching Delete's append-then-mutate ordering.
+	// writeHint() below fsyncs db.main, so per-tombstone fsyncs are avoided.
+	buf := make([]byte, 0, min(len(doomed)*32, batchWriteChunkBytes))
 	for _, e := range doomed {
-		if _, _, err := db.main.append(record{Key: e.key, Deleted: true}); err != nil {
+		var err error
+		buf, err = appendRecordJSON(buf, record{Key: e.key, Deleted: true})
+		if err != nil {
+			return 0, err
+		}
+		buf = append(buf, '\n')
+		if len(buf) >= batchWriteChunkBytes {
+			if _, err := db.main.writeRaw(buf); err != nil {
+				return 0, err
+			}
+			buf = buf[:0]
+		}
+	}
+	if len(buf) > 0 {
+		if _, err := db.main.writeRaw(buf); err != nil {
 			return 0, err
 		}
 	}
 
-	// Retract secondary entries in one sweep per index, then drop the primary
-	// entries (each carries its ix, so retraction needs no separate map).
-	doomedSet := make(map[string]struct{}, len(doomed))
+	// Retract each doomed key's secondary entries directly from e.ix (O(k log n)
+	// per key instead of scanning every secondary index) and remove from pk.
 	for _, e := range doomed {
-		doomedSet[e.key] = struct{}{}
-	}
-	for _, si := range db.secIndexes {
-		si.removePKs(doomedSet)
-	}
-	for _, e := range doomed {
-		db.pk.remove(e.key)
+		if len(e.ix) > 0 {
+			db.retractSecEntries(e.key, e.ix)
+		}
+		db.pk.removeEntry(e.key)
 	}
 
 	// Force a hint rewrite so the trimmed state is the fast-boot snapshot and
-	// covers advances past the tombstones we just appended.
+	// covers advances past the tombstones we just appended (also flushes main).
 	db.writes += len(doomed)
 	if err := db.writeHint(); err != nil {
 		return 0, err

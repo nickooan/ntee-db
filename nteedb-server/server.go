@@ -333,8 +333,15 @@ func (s *Server) handleConn(c net.Conn) {
 		s.mu.Unlock()
 	}()
 
-	r := bufio.NewReaderSize(c, s.cfg.MaxLine)
-	w := bufio.NewWriter(c)
+	// Use an 8 KiB per-connection read buffer instead of allocating MaxLine
+	// (1 MiB) up front for every socket; readLineLimit grows only for rare
+	// long inline lines while still enforcing s.cfg.MaxLine.
+	readBufSize := 8 << 10
+	if s.cfg.MaxLine < readBufSize {
+		readBufSize = s.cfg.MaxLine
+	}
+	r := bufio.NewReaderSize(c, readBufSize)
+	w := bufio.NewWriterSize(c, 16<<10)
 	rw := respWriter{w: w}
 
 	st := connState{}
@@ -343,10 +350,13 @@ func (s *Server) handleConn(c net.Conn) {
 	}
 
 	for {
-		if s.cfg.IdleTimeout > 0 {
+		// Only arm the idle deadline when we are about to read from the
+		// socket — draining already-buffered pipelined commands needs no
+		// deadline syscall per command.
+		if s.cfg.IdleTimeout > 0 && r.Buffered() == 0 {
 			c.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
 		}
-		line, err := readLine(r)
+		line, err := readLineLimit(r, s.cfg.MaxLine)
 		if err != nil {
 			switch {
 			case errors.Is(err, errLineTooLong):
@@ -375,8 +385,12 @@ func (s *Server) handleConn(c net.Conn) {
 			w.Flush()
 			return
 		}
-		if err := w.Flush(); err != nil {
-			return
+		// Flush immediately when no more pipelined bytes are buffered; when a
+		// client pipelines commands, coalesce responses into fewer writes.
+		if quit || r.Buffered() == 0 {
+			if err := w.Flush(); err != nil {
+				return
+			}
 		}
 		if quit {
 			return
