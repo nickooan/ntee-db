@@ -3,6 +3,7 @@ package nteedb
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 
@@ -68,19 +69,48 @@ type secEntry struct {
 // by (value, primary key). Insert/remove are O(log n) wherever the value sorts
 // (the sorted-slice predecessor memmoved the tail — O(N²) to build a hot
 // low-cardinality index; BenchmarkPutIndexedHotValue guards the regression).
-// The query walks keep their positional shape via rank/GetAt over the counted
-// tree: a position lookup is O(log n), a bound search O(log² n).
+//
+// Locking: DB guards every access under db.mu, so the tree uses NoLocks: true.
+// Capped indexes (max > 0) also maintain a per-value count map so MaxPerValue
+// checks are O(1) under cap and O(log n) at cap instead of O(log² n) rank
+// searches.
 type secIndex struct {
-	name string
-	kind ValueKind
-	max  int // cap on records per distinct value; <= 0 = unlimited
-	tree *btree.BTreeG[secEntry]
+	name      string
+	kind      ValueKind
+	max       int // cap on records per distinct value; <= 0 = unlimited
+	tree      *btree.BTreeG[secEntry]
+	strCounts map[string]int  // populated only when max > 0 && kind == KindString
+	numCounts map[float64]int // populated only when max > 0 && kind == KindNumber
 }
 
 func newSecIndex(def IndexDef) *secIndex {
 	si := &secIndex{name: def.Name, kind: def.Kind, max: def.MaxPerValue}
-	si.tree = btree.NewBTreeG(si.less) // less reads si.kind, set above
+	si.tree = btree.NewBTreeGOptions(si.less, btree.Options{NoLocks: true}) // less reads si.kind, set above
+	if si.max > 0 {
+		if si.kind == KindNumber {
+			si.numCounts = make(map[float64]int)
+		} else {
+			si.strCounts = make(map[string]int)
+		}
+	}
 	return si
+}
+
+func (si *secIndex) clear() {
+	si.tree.Clear()
+	if si.strCounts != nil {
+		clear(si.strCounts)
+	}
+	if si.numCounts != nil {
+		clear(si.numCounts)
+	}
+}
+
+func (si *secIndex) groupCount(probe secEntry) int {
+	if si.kind == KindNumber {
+		return si.numCounts[probe.f]
+	}
+	return si.strCounts[probe.s]
 }
 
 // count returns the number of entries.
@@ -152,52 +182,33 @@ func (si *secIndex) valueEqual(a, b secEntry) bool {
 	return a.s == b.s
 }
 
-// valueGreater reports whether a's value is strictly greater than b's (ignoring
-// the primary key).
-func (si *secIndex) valueGreater(a, b secEntry) bool {
-	if si.kind == KindNumber {
-		return a.f > b.f
-	}
-	return a.s > b.s
-}
-
-// lowerBound returns the rank of the first entry >= e (or count if none) — a
-// binary search over positions, O(log² n) on the counted tree.
-func (si *secIndex) lowerBound(e secEntry) int {
-	return sort.Search(si.count(), func(i int) bool {
-		return !si.less(si.at(i), e)
-	})
-}
-
-// upperBoundValue returns the rank of the first entry whose value is strictly
-// greater than the probe's value — i.e. one past the last entry with that value.
-func (si *secIndex) upperBoundValue(e secEntry) int {
-	return sort.Search(si.count(), func(i int) bool {
-		return si.valueGreater(si.at(i), e)
-	})
-}
-
 func (si *secIndex) insert(e secEntry) {
-	si.tree.Set(e) // an exact duplicate (same value + pk) replaces itself
+	_, replaced := si.tree.Set(e) // an exact duplicate (same value + pk) replaces itself
+	if !replaced && si.max > 0 {
+		if si.kind == KindNumber {
+			si.numCounts[e.f]++
+		} else {
+			si.strCounts[e.s]++
+		}
+	}
 }
 
 func (si *secIndex) remove(e secEntry) {
-	si.tree.Delete(e)
-}
-
-// removePKs drops every entry whose primary key is in pks — the bulk
-// counterpart to remove, used by a range delete: one ordered sweep to collect
-// (O(n)), then O(m log n) deletes.
-func (si *secIndex) removePKs(pks map[string]struct{}) {
-	var doomed []secEntry
-	si.tree.Scan(func(e secEntry) bool {
-		if _, gone := pks[e.pk]; gone {
-			doomed = append(doomed, e)
+	_, deleted := si.tree.Delete(e)
+	if deleted && si.max > 0 {
+		if si.kind == KindNumber {
+			if n := si.numCounts[e.f] - 1; n <= 0 {
+				delete(si.numCounts, e.f)
+			} else {
+				si.numCounts[e.f] = n
+			}
+		} else {
+			if n := si.strCounts[e.s] - 1; n <= 0 {
+				delete(si.strCounts, e.s)
+			} else {
+				si.strCounts[e.s] = n
+			}
 		}
-		return true
-	})
-	for _, e := range doomed {
-		si.tree.Delete(e)
 	}
 }
 
@@ -214,11 +225,11 @@ func (si *secIndex) exact(val any, limit int) ([]string, error) {
 	}
 	it := si.tree.Iter()
 	defer it.Release()
-	if !it.Seek(probe) { // first entry >= (val, "") — the group's first, if any
-		return nil, nil
-	}
 
 	if limit >= 0 { // ascending; stop at limit (0 = all)
+		if !it.Seek(probe) { // first entry >= (val, "") — the group's first, if any
+			return nil, nil
+		}
 		var out []string
 		for {
 			e := it.Item()
@@ -236,26 +247,33 @@ func (si *secIndex) exact(val any, limit int) ([]string, error) {
 		return out, nil
 	}
 
-	// limit < 0: the last |limit| of the group, descending. Collect the group
-	// forward, then emit its tail reversed.
-	var grp []string
-	for {
-		e := it.Item()
-		if !si.valueEqual(e, probe) {
-			break
+	// limit < 0: the last |limit| of the group, descending, in O(log n + |limit|)
+	// by seeking to the immediate successor value and stepping backward.
+	var back bool
+	if si.kind == KindNumber {
+		if math.IsInf(probe.f, 1) || math.IsNaN(probe.f) {
+			back = it.Last()
+		} else {
+			next := secEntry{f: math.Nextafter(probe.f, math.Inf(1))}
+			if it.Seek(next) {
+				back = it.Prev()
+			} else {
+				back = it.Last()
+			}
 		}
-		grp = append(grp, e.pk)
-		if !it.Next() {
-			break
+	} else {
+		next := secEntry{s: probe.s + "\x00"}
+		if it.Seek(next) {
+			back = it.Prev()
+		} else {
+			back = it.Last()
 		}
 	}
-	n := -limit
-	if n > len(grp) {
-		n = len(grp)
-	}
-	out := make([]string, 0, n)
-	for i := len(grp) - 1; i >= len(grp)-n; i-- {
-		out = append(out, grp[i])
+	want := -limit
+	var out []string
+	for cnt := 0; back && si.valueEqual(it.Item(), probe) && cnt < want; cnt++ {
+		out = append(out, it.Item().pk)
+		back = it.Prev()
 	}
 	return out, nil
 }
@@ -372,14 +390,18 @@ func (db *DB) write(key string, value []byte, explicit IndexValues, exp int64) e
 	if err != nil {
 		return err
 	}
-	if err := db.checkSelfEviction(key, ix); err != nil {
-		return err
+	if db.hasCappedIndex && len(ix) > 0 {
+		if err := db.checkSelfEviction(key, ix); err != nil {
+			return err
+		}
 	}
 	if err := db.appendRecord(key, value, ix, exp, db.opts.SyncEveryWrite, false); err != nil {
 		return err
 	}
-	if err := db.enforceMaxPerValue(ix); err != nil {
-		return err
+	if db.hasCappedIndex && len(ix) > 0 {
+		if err := db.enforceMaxPerValue(ix); err != nil {
+			return err
+		}
 	}
 	db.writes++
 	db.maybeWriteHint()
@@ -406,6 +428,7 @@ func (db *DB) appendRecord(key string, value []byte, ix map[string]any, exp int6
 	// of blobs.dat. With it, a crash can only ever orphan a blob. Blobs are rare
 	// (values >= BlobThreshold), so the extra fsync on the fast path is cheap.
 	rec := record{Key: key, Value: value, IX: ix, Counter: counter, Exp: exp}
+	var blobSize int32
 	if !counter && db.useBlobFor(len(value)) {
 		bs := db.curBlobs()
 		ref, err := bs.append(value)
@@ -416,6 +439,7 @@ func (db *DB) appendRecord(key string, value []byte, ix map[string]any, exp int6
 			return err
 		}
 		ref.Gen = db.curGen
+		blobSize = ref.Size
 		rec = record{Key: key, Blob: &ref, IX: ix, Exp: exp}
 	}
 
@@ -423,9 +447,22 @@ func (db *DB) appendRecord(key string, value []byte, ix map[string]any, exp int6
 	if err != nil {
 		return err
 	}
-	db.pk.upsert(pkEntry{key: key, off: off, n: n, exp: exp})
-	db.refreshSec(key, ix)
+	db.applyRecordIndexes(key, off, n, blobSize, ix, exp)
 	return nil
+}
+
+// applyRecordIndexes updates the primary index in a single B-tree traversal
+// and refreshes the secondary indexes using the replaced entry's previous ix.
+//
+// Locking: acquires nothing itself — db.mu must already be held by the caller.
+func (db *DB) applyRecordIndexes(key string, off int64, n, blobSize int32, ix map[string]any, exp int64) {
+	prev, replaced := db.pk.set(pkEntry{key: key, off: off, n: n, blobSize: blobSize, ix: ix, exp: exp})
+	if replaced && len(prev.ix) > 0 {
+		db.retractSecEntries(key, prev.ix)
+	}
+	if len(ix) > 0 {
+		db.insertSec(key, ix)
+	}
 }
 
 // enforceMaxPerValue applies each capped index's MaxPerValue to the value
@@ -445,26 +482,38 @@ func (db *DB) enforceMaxPerValue(ix map[string]any) error {
 		if si == nil || si.max <= 0 {
 			continue
 		}
-		probe, err := si.makeEntry(val, "")
-		if err != nil {
-			continue // value already validated on write; be lenient here
+		if err := db.enforceMaxPerValueOne(si, val); err != nil {
+			return err
 		}
-		lo := si.lowerBound(probe)
-		hi := si.upperBoundValue(probe)
-		excess := (hi - lo) - si.max
-		if excess <= 0 {
-			continue
-		}
-		// Snapshot the victim pks (the group's lowest) before retraction below
-		// mutates the tree we are reading.
-		victims := make([]string, 0, excess)
-		for i := lo; i < lo+excess; i++ {
-			victims = append(victims, si.at(i).pk)
-		}
-		for _, pk := range victims {
-			if err := db.deleteLocked(pk); err != nil {
-				return err
+	}
+	return nil
+}
+
+func (db *DB) enforceMaxPerValueOne(si *secIndex, val any) error {
+	probe, err := si.makeEntry(val, "")
+	if err != nil {
+		return nil // value already validated on write; be lenient here
+	}
+	excess := si.groupCount(probe) - si.max
+	if excess <= 0 {
+		return nil
+	}
+	// Snapshot the victim pks (the group's lowest) before retraction below
+	// mutates the tree we are reading.
+	victims := make([]string, 0, excess)
+	it := si.tree.Iter()
+	if it.Seek(probe) {
+		for len(victims) < excess && si.valueEqual(it.Item(), probe) {
+			victims = append(victims, it.Item().pk)
+			if !it.Next() {
+				break
 			}
+		}
+	}
+	it.Release()
+	for _, pk := range victims {
+		if err := db.deleteLocked(pk); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -511,9 +560,7 @@ func (si *secIndex) wouldSelfEvict(val any, key string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	lo := si.lowerBound(probe)
-	hi := si.upperBoundValue(probe)
-	excess := (hi - lo) + 1 - si.max // group size after inserting the new entry
+	excess := si.groupCount(probe) + 1 - si.max // group size after inserting the new entry
 	if excess <= 0 {
 		return false, nil
 	}
@@ -522,12 +569,22 @@ func (si *secIndex) wouldSelfEvict(val any, key string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if i := si.lowerBound(self); i < hi && si.at(i).pk == key {
+	if _, exists := si.tree.Get(self); exists {
 		return false, nil
 	}
 	// The new entry is among the victims iff it sorts at or below the
 	// excess-th smallest existing member of the group.
-	return key <= si.at(lo+excess-1).pk, nil
+	it := si.tree.Iter()
+	defer it.Release()
+	if !it.Seek(probe) {
+		return false, nil
+	}
+	for step := 1; step < excess; step++ {
+		if !it.Next() {
+			return false, nil
+		}
+	}
+	return key <= it.Item().pk, nil
 }
 
 // isObjectValue reports whether value is shaped like a JSON object — leading
@@ -562,33 +619,38 @@ func (db *DB) buildIndexValues(key string, value []byte, explicit IndexValues) (
 		}
 		return nil, nil // immediate value: never run Extract
 	}
-	out := make(map[string]any)
-	for name, val := range explicit {
-		si := db.secIndexes[name]
-		if si == nil {
-			return nil, fmt.Errorf("nteedb: unknown index %q", name)
+	var out map[string]any
+	if len(explicit) > 0 {
+		out = make(map[string]any, len(explicit))
+		for name, val := range explicit {
+			si := db.secIndexes[name]
+			if si == nil {
+				return nil, fmt.Errorf("nteedb: unknown index %q", name)
+			}
+			if _, err := si.makeEntry(val, key); err != nil {
+				return nil, err
+			}
+			out[name] = val
 		}
-		if _, err := si.makeEntry(val, key); err != nil {
-			return nil, err
-		}
-		out[name] = val
 	}
 	for _, def := range db.indexDefs {
 		if def.Extract == nil {
 			continue
 		}
-		if _, done := out[def.Name]; done {
-			continue // explicit value wins
+		if out != nil {
+			if _, done := out[def.Name]; done {
+				continue // explicit value wins
+			}
 		}
 		if v, ok := def.Extract(key, value); ok {
 			if _, err := db.secIndexes[def.Name].makeEntry(v, key); err != nil {
 				return nil, err
 			}
+			if out == nil {
+				out = make(map[string]any, len(db.indexDefs))
+			}
 			out[def.Name] = v
 		}
-	}
-	if len(out) == 0 {
-		return nil, nil
 	}
 	return out, nil
 }
@@ -611,36 +673,10 @@ func (db *DB) insertSec(key string, ix map[string]any) {
 	}
 }
 
-// refreshSec retracts a key's previous secondary entries, applies its new
-// ones, and records ix on the key's primary entry (the single home of "this
-// key's current index values"; there is no separate map). The stored ix map is
-// owned from here on and never mutated in place — every writer allocates a
-// fresh map — which is what lets the background hint writer iterate a COW
-// clone of the primary tree without copying the maps.
-//
-// Locking: acquires nothing itself — db.mu must already be held by the
-// caller (the exported writers take it via lockWrite).
-func (db *DB) refreshSec(key string, ix map[string]any) {
-	db.retractSec(key)
-	if len(ix) == 0 {
-		return
-	}
-	db.insertSec(key, ix)
-	db.pk.setIX(key, ix)
-}
-
-// retractSec removes a key's current secondary entries (used on overwrite
-// and delete). The values are read from the key's primary entry, so this MUST
-// run before pk.remove when a key is being deleted.
-//
-// Locking: acquires nothing itself — db.mu must already be held by the
-// caller (the exported writers take it via lockWrite).
-func (db *DB) retractSec(key string) {
-	e, ok := db.pk.get(key)
-	if !ok || len(e.ix) == 0 {
-		return
-	}
-	for name, val := range e.ix {
+// retractSecEntries removes a key's entries for oldIX from every matching
+// secondary index without touching db.pk.
+func (db *DB) retractSecEntries(key string, oldIX map[string]any) {
+	for name, val := range oldIX {
 		si := db.secIndexes[name]
 		if si == nil {
 			continue
@@ -649,7 +685,6 @@ func (db *DB) retractSec(key string) {
 			si.remove(se)
 		}
 	}
-	db.pk.setIX(key, nil)
 }
 
 // rebuildSec rebuilds all secondary indexes from the ix values carried on
@@ -660,10 +695,12 @@ func (db *DB) retractSec(key string) {
 // caller (Compact/Reindex hold it across the swap).
 func (db *DB) rebuildSec() {
 	for _, si := range db.secIndexes {
-		si.tree.Clear()
+		si.clear()
 	}
 	db.pk.scan(func(e pkEntry) bool {
-		db.insertSec(e.key, e.ix)
+		if len(e.ix) > 0 {
+			db.insertSec(e.key, e.ix)
+		}
 		return true
 	})
 }

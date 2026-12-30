@@ -30,19 +30,47 @@ func main() {}
 
 var errInvalidHandle = errors.New("nteedb: invalid handle")
 
+type capiEnvelope struct {
+	Result any    `json:"result,omitempty"`
+	Err    string `json:"err,omitempty"`
+}
+
+var (
+	emptyReplyBytes      = []byte(`{}`)
+	notFoundJSONBytes    = []byte(`{"result":{"found":false}}`)
+	emptyFoundJSONBytes  = []byte(`{"result":{"found":true}}`)
+	foundJSONPrefixBytes = []byte(`{"result":{"found":true,"json":`)
+	foundBinPrefixBytes  = []byte(`{"result":{"found":true,"v":"`)
+	foundJSONSuffixBytes = []byte(`}}`)
+	foundBinSuffixBytes  = []byte(`"}}`)
+)
+
+// cBytes copies b into a NUL-terminated C malloc buffer without an
+// intermediate Go string copy. Caller frees with nteedb_free.
+func cBytes(b []byte) *C.char {
+	p := C.malloc(C.size_t(len(b) + 1))
+	dst := unsafe.Slice((*byte)(p), len(b)+1)
+	copy(dst, b)
+	dst[len(b)] = 0
+	return (*C.char)(p)
+}
+
 // reply marshals a JSON envelope and returns it as a C string (caller frees).
 func reply(result any, err error) *C.char {
-	env := map[string]any{}
+	if err == nil && result == nil {
+		return cBytes(emptyReplyBytes)
+	}
+	var env capiEnvelope
 	if err != nil {
-		env["err"] = err.Error()
-	} else if result != nil {
-		env["result"] = result
+		env.Err = err.Error()
+	} else {
+		env.Result = result
 	}
 	b, mErr := json.Marshal(env)
 	if mErr != nil {
 		b = []byte(`{"err":"nteedb: failed to encode result"}`)
 	}
-	return C.CString(string(b))
+	return cBytes(b)
 }
 
 //export nteedb_open
@@ -99,7 +127,10 @@ func nteedb_put(h C.uint, key *C.char, val *C.uchar, valLen C.int, ixJSON *C.cha
 	if db == nil {
 		return reply(nil, errInvalidHandle)
 	}
-	value := C.GoBytes(unsafe.Pointer(val), valLen)
+	var value []byte
+	if valLen > 0 {
+		value = unsafe.Slice((*byte)(unsafe.Pointer(val)), int(valLen))
+	}
 	ixStr := C.GoString(ixJSON)
 	if ixStr == "" {
 		return reply(nil, db.Put(C.GoString(key), value, ttlArg(ttlMillis)...))
@@ -227,7 +258,32 @@ func nteedb_get_json(h C.uint, key *C.char) *C.char {
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(encodeValJSON(v, ok), nil)
+	if !ok {
+		return cBytes(notFoundJSONBytes)
+	}
+	if len(v) == 0 {
+		return cBytes(emptyFoundJSONBytes)
+	}
+	if json.Valid(v) {
+		total := len(foundJSONPrefixBytes) + len(v) + len(foundJSONSuffixBytes)
+		p := C.malloc(C.size_t(total + 1))
+		dst := unsafe.Slice((*byte)(p), total+1)
+		n := copy(dst, foundJSONPrefixBytes)
+		n += copy(dst[n:], v)
+		n += copy(dst[n:], foundJSONSuffixBytes)
+		dst[n] = 0
+		return (*C.char)(p)
+	}
+	encLen := base64.StdEncoding.EncodedLen(len(v))
+	total := len(foundBinPrefixBytes) + encLen + len(foundBinSuffixBytes)
+	p := C.malloc(C.size_t(total + 1))
+	dst := unsafe.Slice((*byte)(p), total+1)
+	n := copy(dst, foundBinPrefixBytes)
+	base64.StdEncoding.Encode(dst[n:n+encLen], v)
+	n += encLen
+	n += copy(dst[n:], foundBinSuffixBytes)
+	dst[n] = 0
+	return (*C.char)(p)
 }
 
 //export nteedb_get_many_json
@@ -337,8 +393,15 @@ func nteedb_put_batch_bin(h C.uint, metaJSON *C.char, blob *C.uchar, blobLen C.i
 	if err := json.Unmarshal([]byte(C.GoString(metaJSON)), &metas); err != nil {
 		return reply(nil, err)
 	}
-	// One copy of the whole value blob; each item's value is a subslice of it.
-	buf := C.GoBytes(unsafe.Pointer(blob), blobLen)
+	if blobLen < 0 {
+		return reply(nil, errors.New("nteedb: batch blob length mismatch"))
+	}
+	// Zero-copy view of the caller's value blob (valid for the duration of this
+	// call; db.PutBatch never retains slices referencing the input).
+	var buf []byte
+	if blobLen > 0 {
+		buf = unsafe.Slice((*byte)(unsafe.Pointer(blob)), int(blobLen))
+	}
 	items := make([]nteedb.PutItem, len(metas))
 	off := 0
 	for i, m := range metas {

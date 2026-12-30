@@ -109,10 +109,16 @@ func (l *mainLog) append(r record) (off int64, n int32, err error) {
 	return l.appendSync(r, l.sync)
 }
 
+// batchWriteChunkBytes caps the per-write coalescing buffer used by PutBatch
+// and range deletes, amortizing write(2) syscalls while keeping peak RAM O(1)
+// even for huge batches.
+const batchWriteChunkBytes = 64 << 10
+
 // appendSync is append with an explicit per-write fsync decision: batch writers
 // pass false and issue one flush at the end of the batch instead.
 func (l *mainLog) appendSync(r record, sync bool) (off int64, n int32, err error) {
-	data, err := marshalRecord(r)
+	est := 33 + len(r.Key) + len(r.Value) + len(r.Text)
+	data, err := appendRecordJSON(make([]byte, 0, est), r)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -129,6 +135,17 @@ func (l *mainLog) appendSync(r record, sync bool) (off int64, n int32, err error
 	n = int32(len(data))
 	l.size += int64(n)
 	return off, n, nil
+}
+
+// writeRaw appends a pre-framed buffer of one or more JSONL lines to the main
+// log in a single write(2) call, returning the starting byte offset.
+func (l *mainLog) writeRaw(data []byte) (off int64, err error) {
+	off = l.size
+	if _, err := l.f.Write(data); err != nil {
+		return 0, err
+	}
+	l.size += int64(len(data))
+	return off, nil
 }
 
 // flush fsyncs the underlying file.
@@ -160,7 +177,7 @@ func scanMainLog(path string, from int64, fn func(r record, off int64, n int32) 
 	if _, err := f.Seek(from, io.SeekStart); err != nil {
 		return 0, err
 	}
-	r := bufio.NewReader(f)
+	r := bufio.NewReaderSize(f, 64<<10)
 	off := from
 	for {
 		line, rerr := r.ReadBytes('\n')

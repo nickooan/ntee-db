@@ -60,7 +60,8 @@ function indexValueToken(name, val) {
 export class NteeClient {
   #socket
   #pending = [] // FIFO of {command, resolve, reject, decode}
-  #recv = Buffer.alloc(0)
+  #pendingHead = 0 // head pointer for amortized O(1) dequeue under pipelining
+  #chunks = [] // buffered incoming chunks awaiting a newline
   #closed = false
   #closeError = null
 
@@ -83,8 +84,13 @@ export class NteeClient {
       const err =
         this.#closeError ?? new NteeConnectionError("nteedb: connection closed")
       const pending = this.#pending
+      const head = this.#pendingHead
       this.#pending = []
-      for (const p of pending) p.reject(err)
+      this.#pendingHead = 0
+      this.#chunks = []
+      for (let i = head; i < pending.length; i++) {
+        pending[i].reject(err)
+      }
     })
   }
 
@@ -156,12 +162,44 @@ export class NteeClient {
     return this.#closed
   }
 
+  #dequeuePending() {
+    if (this.#pendingHead >= this.#pending.length) return undefined
+    const p = this.#pending[this.#pendingHead]
+    this.#pending[this.#pendingHead++] = undefined
+    if (this.#pendingHead === this.#pending.length) {
+      this.#pending.length = 0
+      this.#pendingHead = 0
+    } else if (
+      this.#pendingHead >= 1024 &&
+      this.#pendingHead * 2 >= this.#pending.length
+    ) {
+      this.#pending.copyWithin(0, this.#pendingHead)
+      this.#pending.length -= this.#pendingHead
+      this.#pendingHead = 0
+    }
+    return p
+  }
+
   #onData(chunk) {
-    this.#recv = this.#recv.length ? Buffer.concat([this.#recv, chunk]) : chunk
+    let buf
+    if (this.#chunks.length === 0) {
+      buf = chunk
+    } else if (chunk.indexOf(10) < 0) {
+      // Multi-chunk response without a newline yet: O(1) append instead of
+      // O(size²) Buffer.concat on every incoming TCP segment.
+      this.#chunks.push(chunk)
+      return
+    } else {
+      this.#chunks.push(chunk)
+      buf = Buffer.concat(this.#chunks)
+      this.#chunks.length = 0
+    }
+
+    let off = 0
     let nl
-    while ((nl = this.#recv.indexOf(10)) >= 0) {
-      const line = this.#recv.subarray(0, nl).toString()
-      this.#recv = this.#recv.subarray(nl + 1)
+    while ((nl = buf.indexOf(10, off)) >= 0) {
+      const line = buf.toString("utf8", off, nl)
+      off = nl + 1
       let env
       try {
         env = JSON.parse(line)
@@ -169,7 +207,7 @@ export class NteeClient {
         this.#fatal(`nteedb: malformed response line: ${line.slice(0, 120)}`)
         return
       }
-      const p = this.#pending.shift()
+      const p = this.#dequeuePending()
       if (!p) {
         this.#fatal("nteedb: response with no command in flight (desync)")
         return
@@ -183,6 +221,16 @@ export class NteeClient {
           p.reject(err)
         }
       }
+    }
+    if (off < buf.length) {
+      // Copy trailing partial line out when small relative to buf so a large
+      // completed chunk is not retained in memory.
+      const rem = buf.length - off
+      const tail =
+        off > 0 && rem * 2 < buf.length
+          ? Buffer.from(buf.subarray(off))
+          : buf.subarray(off)
+      this.#chunks.push(tail)
     }
   }
 

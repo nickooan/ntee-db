@@ -35,18 +35,25 @@ const counterWidth = 20
 // formatCounter renders v in the fixed-width counter form.
 func formatCounter(v int64) []byte {
 	b := make([]byte, counterWidth)
+	formatCounterInto(b, v)
+	return b
+}
+
+// formatCounterInto writes v in the fixed-width counter form into dst
+// (which must have len >= counterWidth), avoiding a heap allocation on the
+// in-place patch fast path.
+func formatCounterInto(dst []byte, v int64) {
 	sign := byte('+')
 	mag := uint64(v)
 	if v < 0 {
 		sign = '-'
 		mag = uint64(-(v + 1)) + 1 // negate without overflowing on MinInt64
 	}
-	b[0] = sign
+	dst[0] = sign
 	for i := counterWidth - 1; i >= 1; i-- {
-		b[i] = byte('0' + mag%10)
+		dst[i] = byte('0' + mag%10)
 		mag /= 10
 	}
-	return b
 }
 
 // parseCounter parses the fixed-width counter form. ok is false for anything
@@ -224,7 +231,7 @@ func (db *DB) Take(key string, amount, left int64, ttl ...time.Duration) (bool, 
 // counter is cleaned up inline here rather than via the async reaper.
 func (db *DB) counterUpdate(key string, createExp int64, step func(cur int64) (next int64, apply bool, err error)) (int64, bool, error) {
 	e, ok := db.pk.get(key)
-	if ok && e.expiredAt(nowMillis()) {
+	if ok && e.exp != 0 && e.expiredAt(nowMillis()) {
 		// The window lapsed: durably delete the stale counter and fall into
 		// the create path, so the count restarts from 0 with a fresh expiry.
 		if err := db.deleteLocked(key); err != nil {
@@ -242,7 +249,61 @@ func (db *DB) counterUpdate(key string, createExp int64, step func(cur int64) (n
 		return next, true, db.incrAppend(key, next, createExp)
 	}
 
-	rec, err := db.readRecord(e)
+	// Read raw record line into a pooled scratch buffer (avoiding per-call
+	// heap allocs and json.Unmarshal/json.Marshal round-trips).
+	bp := readBufPool.Get().(*[]byte)
+	raw := *bp
+	if cap(raw) < int(e.n) {
+		raw = make([]byte, e.n)
+	} else {
+		raw = raw[:e.n]
+	}
+	defer func() {
+		if cap(raw) <= maxPooledReadBuf {
+			*bp = raw[:0]
+			readBufPool.Put(bp)
+		}
+	}()
+	if _, err := db.reader.ReadAt(raw, e.off); err != nil {
+		return 0, false, err
+	}
+	line := bytes.TrimSuffix(raw, []byte{'\n'})
+
+	// Fast zero-alloc path: scan top-level JSON fields directly in the raw
+	// on-disk bytes to verify the counter flag and locate the 20-byte value.
+	if valStart, valLen, isCounter, hasBlob, hasV, scanned := scanCounterLine(line); scanned {
+		if hasBlob || !isCounter {
+			return 0, false, ErrNotCounter
+		}
+		if !hasV && valLen == counterWidth {
+			cur, pok := parseCounter(line[valStart : valStart+counterWidth])
+			if !pok {
+				return 0, false, ErrNotCounter // flag set but bytes malformed: refuse to touch
+			}
+			next, apply, err := step(cur)
+			if err != nil || !apply {
+				return next, false, err
+			}
+			if len(e.ix) == 0 {
+				var cbuf [counterWidth]byte
+				formatCounterInto(cbuf[:], next)
+				if _, err := db.patcher.WriteAt(cbuf[:], e.off+int64(valStart)); err != nil {
+					return 0, false, err
+				}
+				if db.opts.SyncEveryWrite {
+					if err := db.patcher.Sync(); err != nil {
+						return 0, false, err
+					}
+				}
+				return next, true, nil
+			}
+			return next, true, db.incrAppend(key, next, e.exp)
+		}
+	}
+
+	// Fallback path for non-compact JSON, legacy base64 counters, or malformed
+	// records: full decode + append rewrite.
+	rec, err := unmarshalRecord(line)
 	if err != nil {
 		return 0, false, err
 	}
@@ -256,34 +317,6 @@ func (db *DB) counterUpdate(key string, createExp int64, step func(cur int64) (n
 	next, apply, err := step(cur)
 	if err != nil || !apply {
 		return next, false, err
-	}
-
-	// In-place fast path. Counters carry no index entries (they are
-	// primary-key-only), so nothing can go stale under a byte patch. The
-	// e.ix check is a defensive invariant guard: a counter record with index
-	// entries should not exist, but if one ever does, the append fallback
-	// rewrites it with nil ix, retracting the stale entries.
-	if len(e.ix) == 0 {
-		line, err := marshalRecord(rec)
-		if err == nil && int32(len(line))+1 == e.n {
-			// Locate the value inside the marshaled line. The pattern cannot
-			// occur inside the escaped key field: its quotes would be \" there.
-			pat := append([]byte(`"s":"`), rec.Value...)
-			pat = append(pat, '"')
-			if idx := bytes.Index(line, pat); idx >= 0 {
-				if _, err := db.patcher.WriteAt(formatCounter(next), e.off+int64(idx)+5); err != nil {
-					return 0, false, err
-				}
-				if db.opts.SyncEveryWrite {
-					if err := db.patcher.Sync(); err != nil {
-						return 0, false, err
-					}
-				}
-				return next, true, nil
-			}
-		}
-		// Any mismatch (marshal drift, length, pattern): fall through to the
-		// always-correct append path.
 	}
 	return next, true, db.incrAppend(key, next, e.exp) // preserve the live TTL
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -173,34 +174,232 @@ func (s *Schema) Kinds() map[string]nteedb.ValueKind {
 }
 
 // jsonPathExtract compiles a dotted path ("a.b.c") into an IndexDef.Extract:
-// decode the record, walk the path, and accept only a value matching the
-// declared kind — same semantics the JS binding documents for jsonPath.
+// walk the raw JSON bytes directly along the path without unmarshaling the
+// entire document into maps, and accept only a value matching the declared
+// kind — same semantics the JS binding documents for jsonPath.
 func jsonPathExtract(path string, kind nteedb.ValueKind) func(key string, value []byte) (any, bool) {
 	segs := strings.Split(path, ".")
 	return func(_ string, value []byte) (any, bool) {
-		var v any
-		if err := json.Unmarshal(value, &v); err != nil {
+		raw, ok := findJSONPath(value, segs)
+		if !ok {
 			return nil, false
-		}
-		for _, seg := range segs {
-			m, ok := v.(map[string]any)
-			if !ok {
-				return nil, false
-			}
-			if v, ok = m[seg]; !ok {
-				return nil, false
-			}
 		}
 		switch kind {
 		case nteedb.KindString:
-			if s, ok := v.(string); ok {
-				return s, true
+			if len(raw) < 2 || raw[0] != '"' {
+				return nil, false
 			}
+			inner := raw[1 : len(raw)-1]
+			if bytes.IndexByte(inner, '\\') < 0 {
+				return string(inner), true
+			}
+			var s string
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return nil, false
+			}
+			return s, true
 		case nteedb.KindNumber:
-			if f, ok := v.(float64); ok {
-				return f, true
+			if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) {
+				return nil, false
 			}
+			f, err := strconv.ParseFloat(string(raw), 64)
+			if err != nil {
+				return nil, false
+			}
+			return f, true
 		}
 		return nil, false
 	}
+}
+
+// findJSONPath walks a JSON object along segs without allocating intermediate
+// maps, returning the raw JSON token slice at the target path.
+func findJSONPath(b []byte, segs []string) ([]byte, bool) {
+	cur := b
+	for depth, want := range segs {
+		val, ok := findJSONObjectField(cur, want)
+		if !ok {
+			return nil, false
+		}
+		if depth == len(segs)-1 {
+			return val, true
+		}
+		cur = val
+	}
+	return nil, false
+}
+
+func skipJSONWS(b []byte, i int) int {
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+func scanJSONStringEnd(b []byte, start int) (end int, hasEsc bool, ok bool) {
+	for i := start + 1; i < len(b); i++ {
+		c := b[i]
+		if c == '"' {
+			return i, hasEsc, true
+		}
+		if c == '\\' {
+			hasEsc = true
+			i++
+			if i >= len(b) {
+				return 0, true, false
+			}
+			continue
+		}
+		if c < 0x20 {
+			return 0, hasEsc, false
+		}
+	}
+	return 0, hasEsc, false
+}
+
+func skipJSONToken(b []byte, i int) (int, bool) {
+	i = skipJSONWS(b, i)
+	n := len(b)
+	if i >= n {
+		return 0, false
+	}
+	switch b[i] {
+	case '"':
+		end, _, ok := scanJSONStringEnd(b, i)
+		if !ok {
+			return 0, false
+		}
+		return end + 1, true
+	case '{', '[':
+		open, closeCh := b[i], byte('}')
+		if open == '[' {
+			closeCh = ']'
+		}
+		depth := 1
+		i++
+		for i < n && depth > 0 {
+			switch b[i] {
+			case '"':
+				end, _, ok := scanJSONStringEnd(b, i)
+				if !ok {
+					return 0, false
+				}
+				i = end + 1
+			case open:
+				depth++
+				i++
+			case closeCh:
+				depth--
+				i++
+			default:
+				i++
+			}
+		}
+		if depth != 0 {
+			return 0, false
+		}
+		return i, true
+	case 't':
+		if i+4 <= n && string(b[i:i+4]) == "true" {
+			return i + 4, true
+		}
+		return 0, false
+	case 'f':
+		if i+5 <= n && string(b[i:i+5]) == "false" {
+			return i + 5, true
+		}
+		return 0, false
+	case 'n':
+		if i+4 <= n && string(b[i:i+4]) == "null" {
+			return i + 4, true
+		}
+		return 0, false
+	default:
+		start := i
+		if b[i] == '-' {
+			i++
+		}
+		for i < n && b[i] >= '0' && b[i] <= '9' {
+			i++
+		}
+		if i < n && b[i] == '.' {
+			i++
+			for i < n && b[i] >= '0' && b[i] <= '9' {
+				i++
+			}
+		}
+		if i < n && (b[i] == 'e' || b[i] == 'E') {
+			i++
+			if i < n && (b[i] == '+' || b[i] == '-') {
+				i++
+			}
+			for i < n && b[i] >= '0' && b[i] <= '9' {
+				i++
+			}
+		}
+		if i == start {
+			return 0, false
+		}
+		return i, true
+	}
+}
+
+func findJSONObjectField(b []byte, want string) ([]byte, bool) {
+	i := skipJSONWS(b, 0)
+	n := len(b)
+	if i >= n || b[i] != '{' {
+		return nil, false
+	}
+	i = skipJSONWS(b, i+1)
+	if i < n && b[i] == '}' {
+		return nil, false
+	}
+	for i < n {
+		if b[i] != '"' {
+			return nil, false
+		}
+		kEnd, kEsc, ok := scanJSONStringEnd(b, i)
+		if !ok {
+			return nil, false
+		}
+		var match bool
+		if !kEsc {
+			match = string(b[i+1:kEnd]) == want
+		} else {
+			var k string
+			if json.Unmarshal(b[i:kEnd+1], &k) == nil && k == want {
+				match = true
+			}
+		}
+		i = skipJSONWS(b, kEnd+1)
+		if i >= n || b[i] != ':' {
+			return nil, false
+		}
+		valStart := skipJSONWS(b, i+1)
+		valEnd, ok := skipJSONToken(b, valStart)
+		if !ok {
+			return nil, false
+		}
+		if match {
+			return b[valStart:valEnd], true
+		}
+		i = skipJSONWS(b, valEnd)
+		if i >= n {
+			return nil, false
+		}
+		if b[i] == ',' {
+			i = skipJSONWS(b, i+1)
+			continue
+		}
+		if b[i] == '}' {
+			return nil, false
+		}
+		return nil, false
+	}
+	return nil, false
 }

@@ -182,16 +182,31 @@ export class NteeDB {
    */
   putMany(items) {
     this.#assertOpen()
-    const metas = new Array(items.length)
-    const bufs = new Array(items.length)
-    for (let i = 0; i < items.length; i++) {
+    const count = items.length
+    const metas = new Array(count)
+    const vals = new Array(count)
+    let totalBytes = 0
+    for (let i = 0; i < count; i++) {
       const { key, value, ix } = items[i]
       const val = toStorable(value)
-      const buf = Buffer.isBuffer(val) ? val : Buffer.from(val, "utf8")
-      bufs[i] = buf
-      metas[i] = ix ? { k: key, n: buf.length, ix } : { k: key, n: buf.length }
+      const len = Buffer.isBuffer(val)
+        ? val.length
+        : Buffer.byteLength(val, "utf8")
+      vals[i] = val
+      totalBytes += len
+      metas[i] = ix ? { k: key, n: len, ix } : { k: key, n: len }
     }
-    const blob = Buffer.concat(bufs)
+    const blob = Buffer.allocUnsafe(totalBytes)
+    let off = 0
+    for (let i = 0; i < count; i++) {
+      const val = vals[i]
+      if (Buffer.isBuffer(val)) {
+        val.copy(blob, off)
+        off += val.length
+      } else {
+        off += blob.write(val, off, "utf8")
+      }
+    }
     return callAsync(
       fns.putBatchBin,
       this.#h,

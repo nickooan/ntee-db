@@ -14,6 +14,17 @@ import (
 
 var jsonNull = json.RawMessage("null")
 
+type getmRow struct {
+	Key   string `json:"key"`
+	Found bool   `json:"found"`
+	Value any    `json:"value"`
+}
+
+type ixrecRow struct {
+	Key   string `json:"key"`
+	Value any    `json:"value"`
+}
+
 // parseTTLMillis parses an optional trailing ttlms token: a positive integer
 // number of milliseconds.
 func parseTTLMillis(cmd, tok string) (time.Duration, error) {
@@ -34,7 +45,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 	// ---- session (no auth needed; same pre-auth allowlist as redis: AUTH,
 	// HELLO, QUIT — notably ping is NOT on it) ----
 	case "quit":
-		return true, rw.ok(true)
+		return true, rw.okTrue()
 
 	case "hello":
 		// The handshake works pre-auth so a client can discover how to log
@@ -59,7 +70,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 			return false, rw.fail("%v", err)
 		}
 		st.authed, st.role = true, role
-		return false, rw.ok(true)
+		return false, rw.okTrue()
 	}
 
 	if err := st.requireAuth(); err != nil {
@@ -68,7 +79,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 
 	switch cmd {
 	case "ping":
-		return false, rw.ok("pong")
+		return false, rw.okPong()
 
 	// ---- reads (parallel under the core's RLock) ----
 	case "get":
@@ -80,9 +91,9 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 			return false, rw.fail("%v", err)
 		}
 		if !ok {
-			return false, rw.found(false, jsonNull)
+			return false, rw.foundMiss()
 		}
-		return false, rw.found(true, jsonValue(value))
+		return false, rw.foundValue(value)
 
 	case "getm":
 		if len(args) == 0 {
@@ -92,13 +103,13 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		out := make([]map[string]any, len(args))
+		out := make([]getmRow, len(args))
 		for i, key := range args {
-			entry := map[string]any{"key": key, "found": found[i], "value": jsonNull}
+			row := getmRow{Key: key, Found: found[i], Value: jsonNull}
 			if found[i] {
-				entry["value"] = jsonValue(values[i])
+				row.Value = jsonValue(values[i])
 			}
-			out[i] = entry
+			out[i] = row
 		}
 		return false, rw.ok(out)
 
@@ -106,7 +117,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if len(args) != 1 {
 			return false, rw.fail("usage: has <pk>")
 		}
-		return false, rw.ok(s.db.Has(args[0]))
+		return false, rw.okBool(s.db.Has(args[0]))
 
 	case "scan":
 		prefix := ""
@@ -142,7 +153,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(ok)
+		return false, rw.okBool(ok)
 
 	case "ixp":
 		if len(args) < 2 || len(args) > 3 {
@@ -189,12 +200,12 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		out := make([]map[string]any, 0, len(keys))
+		out := make([]ixrecRow, 0, len(keys))
 		for i, key := range keys {
 			if !found[i] {
 				continue // deleted between the index read and the value read
 			}
-			out = append(out, map[string]any{"key": key, "value": jsonValue(values[i])})
+			out = append(out, ixrecRow{Key: key, Value: jsonValue(values[i])})
 		}
 		return false, rw.ok(out)
 
@@ -216,7 +227,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err := s.db.Put(args[0], value); err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(true)
+		return false, rw.okTrue()
 
 	case "putex":
 		// The framed put with a time-to-live. A trailing TTL on plain `put`
@@ -241,7 +252,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err := s.db.Put(args[0], value, ttl); err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(true)
+		return false, rw.okTrue()
 
 	case "putx":
 		if len(args) < 3 || len(args) > 4 {
@@ -278,7 +289,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err := s.db.PutIndexed(args[0], value, ix, ttl...); err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(true)
+		return false, rw.okTrue()
 
 	case "incr", "decr":
 		if len(args) < 1 || len(args) > 3 {
@@ -310,7 +321,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(v)
+		return false, rw.okInt64(v)
 
 	case "topup", "take":
 		bound := "max"
@@ -341,13 +352,13 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 			if err != nil {
 				return false, rw.fail("%v", err)
 			}
-			return false, rw.ok(over)
+			return false, rw.okInt64(over)
 		}
 		applied, err := s.db.Take(args[0], amount, limit, ttl...)
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(applied)
+		return false, rw.okBool(applied)
 
 	case "del":
 		if len(args) != 1 {
@@ -356,7 +367,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err := s.db.Delete(args[0]); err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(true)
+		return false, rw.okTrue()
 
 	case "rml", "rmg":
 		if len(args) != 1 {
@@ -372,7 +383,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(n)
+		return false, rw.okInt64(int64(n))
 
 	// ---- introspection ----
 	case "stats":
