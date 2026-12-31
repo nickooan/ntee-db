@@ -49,7 +49,7 @@ func (db *DB) failStop(cause error) error {
 // is lost before the rename metadata is durable, the old main.jsonl simply
 // remains and the leftover .compact file is ignored on the next open.
 func (db *DB) Compact() error {
-	return db.rewriteGatedRaw(db.compactTransform, true)
+	return db.rewriteGatedRaw(db.compactTransform, true, false)
 }
 
 // compactTransform keeps a record as-is except for filtering its ix down to the
@@ -157,31 +157,34 @@ type blobRewrite struct {
 // transform to each, then atomically swaps the file in and rebuilds in-memory
 // state, all behind the compaction gate.
 func (db *DB) rewriteGated(transform func(record) (record, error)) error {
-	return db.rewriteGatedRaw(transform, false)
+	return db.rewriteGatedRaw(transform, false, true)
 }
 
-func (db *DB) rewriteGatedRaw(transform func(record) (record, error), rawCopy bool) error {
+func (db *DB) rewriteGatedRaw(transform func(record) (record, error), rawCopy, rebuildSec bool) error {
 	if err := db.raiseGate(); err != nil {
 		return err
 	}
 	defer db.lowerGate()
-	return db.rewriteBody(transform, nil, rawCopy)
+	return db.rewriteBody(transform, nil, rawCopy, rebuildSec)
 }
 
 // rewriteBody is the rebuild + swap shared by Compact/Reindex/Relieve.
 // Callers hold the raised compaction gate: every mutation waits in lockWrite,
 // which alone makes the long buildRewrite phase safe — db.pk / db.reader /
 // db.secIndexes / db.blobs are only read concurrently (by readers under
-// mu.RLock, which keep working). db.mu is held exclusively only for the swap
-// at the end. br, when non-nil, is the new blob generation Relieve is
-// writing; it is made durable before the main rename commits refs into it,
-// and the swap retires every other generation (all refs now point at br).
-func (db *DB) rewriteBody(transform func(record) (record, error), br *blobRewrite, rawCopy bool) error {
+// mu.RLock, which keep working). db.mu is held exclusively only for the brief
+// pointer/file swap; secondary indexes for Reindex are pre-built before the
+// exclusive lock, and the hint checkpoint runs after unlocking mu (still under
+// the compaction gate so no writer can mutate state meanwhile). br, when
+// non-nil, is the new blob generation Relieve is writing; it is made durable
+// before the main rename commits refs into it, and the swap retires every other
+// generation (all refs now point at br).
+func (db *DB) rewriteBody(transform func(record) (record, error), br *blobRewrite, rawCopy, rebuildSec bool) error {
 	newMain := db.mainPath + ".compact"
 	_ = os.Remove(newMain)
 
-	// Long phase — readers stay live, writers wait on the gate.
-	newIdx, err := db.buildRewrite(newMain, transform, rawCopy)
+	// Long phase — readers stay live on old state, writers wait on the gate.
+	newIdx, expiredWithIX, err := db.buildRewrite(newMain, transform, rawCopy)
 	if err != nil {
 		_ = os.Remove(newMain)
 		return err
@@ -194,10 +197,15 @@ func (db *DB) rewriteBody(transform func(record) (record, error), br *blobRewrit
 			return err
 		}
 	}
+	var newSec map[string]*secIndex
+	if rebuildSec {
+		// Pre-build the new secondary indexes off db.mu so the exclusive swap
+		// below is a single O(1) map replacement.
+		newSec = db.buildSecFrom(newIdx)
+	}
 
-	// Brief exclusive phase.
+	// Brief exclusive phase — no readers or writers run here.
 	db.mu.Lock()
-	defer db.mu.Unlock()
 
 	// Swap: close old main handles, atomically replace the file, reopen. Past
 	// this point the old handles are gone — any failure below must fail-stop
@@ -206,20 +214,33 @@ func (db *DB) rewriteBody(transform func(record) (record, error), br *blobRewrit
 	// confusing "file already closed" errors.
 	_ = (mainHandles{log: db.main, reader: db.reader, patcher: db.patcher}).close()
 	if err := os.Rename(newMain, db.mainPath); err != nil {
-		return db.failStop(err)
+		err = db.failStop(err)
+		db.mu.Unlock()
+		return err
 	}
 
 	h, err := openMainHandles(db.mainPath, db.opts.SyncEveryWrite)
 	if err != nil {
-		return db.failStop(err)
+		err = db.failStop(err)
+		db.mu.Unlock()
+		return err
 	}
 	db.main = h.log
 	db.reader = h.reader
 	db.patcher = h.patcher
 	db.pk = newIdx
 	db.blobSizesKnown = true
-	db.rebuildSec()
+	if rebuildSec {
+		db.secIndexes = newSec
+	} else {
+		// Compact/Relieve never change live secondary index values; only
+		// expired keys skipped during buildRewrite need retraction.
+		for _, e := range expiredWithIX {
+			db.retractSecEntries(e.key, e.ix)
+		}
+	}
 	db.writes = 0
+	db.hintClean = false
 	if br != nil {
 		// Every live ref now points at the new generation: retire the others.
 		// (A crash before these removals just leaves stray unreferenced files,
@@ -232,8 +253,26 @@ func (db *DB) rewriteBody(transform func(record) (record, error), br *blobRewrit
 		db.blobs[br.gen] = br.store
 		db.curGen = br.gen
 	}
+	// Invalidate any pre-compaction async hint snapshot while still holding mu,
+	// then snapshot handles to run the hint checkpoint with readers unblocked.
+	db.hintGen.Add(1)
+	hintMain := db.main
+	hintBlobs := db.curBlobs()
+	hintPK := db.pk
+	hintCovers := db.main.size
+	db.mu.Unlock()
 
-	return db.writeHint()
+	// Readers are now live on the new state; the compaction gate stays raised
+	// until lowerGate(), so no writer or Close can mutate pk or close handles
+	// while we write the synchronous hint checkpoint.
+	if err := db.writeHintCheckpoint(hintMain, hintBlobs, hintPK, hintCovers, true); err != nil {
+		return err
+	}
+	db.mu.Lock()
+	db.hintClean = true
+	db.dirty = false
+	db.mu.Unlock()
+	return nil
 }
 
 // BlobsRelieve rewrites every blob into a fresh generation file, dropping
@@ -273,7 +312,7 @@ func (db *DB) BlobsRelieve() error {
 		rec.Blob = &ref
 		return rec, nil
 	}
-	if err := db.rewriteBody(transform, br, false); err != nil {
+	if err := db.rewriteBody(transform, br, false, false); err != nil {
 		// Pre-commit failures leave the new generation unreferenced — remove
 		// it. After a post-commit fail-stop (db.closed) the committed main log
 		// DOES reference it: keep the file so the next Open recovers.
@@ -342,24 +381,22 @@ func (db *DB) BlobUsage() (BlobUsage, error) {
 
 // buildRewrite writes a new main log at path containing only the current live
 // records (in sorted key order), applying transform to each. It returns the new
-// primary index; each entry carries its final ix values, from which the
-// secondary indexes are rebuilt.
-func (db *DB) buildRewrite(path string, transform func(record) (record, error), rawCopy bool) (*pkIndex, error) {
+// primary index and any expired entries that carried secondary-index values
+// (so Compact/Relieve can retract them without rebuilding all secondary trees).
+func (db *DB) buildRewrite(path string, transform func(record) (record, error), rawCopy bool) (*pkIndex, []pkEntry, error) {
 	mf, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	w := bufio.NewWriterSize(mf, 64<<10)
 
 	newIdx := newPkIndex()
+	var expiredWithIX []pkEntry
 	var off int64
 	var scanErr error
 	var readBuf []byte
 	writeBuf := make([]byte, 0, 512)
 	now := nowMillis()
-	vTag := []byte(`"v":`)
-	ixTag := []byte(`"ix":`)
-	bTag := []byte(`"b":`)
 
 	db.pk.scan(func(e pkEntry) bool { // ascending key order → newIdx.load bulk path
 		if rewriteRecordHook != nil {
@@ -367,9 +404,11 @@ func (db *DB) buildRewrite(path string, transform func(record) (record, error), 
 		}
 		if e.exp != 0 && e.expiredAt(now) {
 			// Expired keys are dropped by the way: never written, never in
-			// newIdx — and rebuildSec after the swap purges their secondary
-			// entries. This is the backstop for anything the lazy reaper
-			// never got to. Checked on the in-memory entry, before the pread.
+			// newIdx — and their secondary entries are retracted at swap.
+			// Checked on the in-memory entry, before the pread.
+			if len(e.ix) > 0 {
+				expiredWithIX = append(expiredWithIX, e)
+			}
 			return true
 		}
 		if len(readBuf) < int(e.n) {
@@ -387,9 +426,7 @@ func (db *DB) buildRewrite(path string, transform func(record) (record, error), 
 		// is known, copy the raw JSONL line directly with zero JSON decode/encode.
 		if rawCopy && len(raw) > 0 && raw[len(raw)-1] == '\n' &&
 			db.allIXKnown(e.ix) &&
-			!bytes.Contains(line, vTag) &&
-			(len(e.ix) > 0 || !bytes.Contains(line, ixTag)) &&
-			(db.blobSizesKnown || !bytes.Contains(line, bTag)) {
+			canRawCopyLine(line, len(e.ix) > 0, db.blobSizesKnown) {
 			if _, err := w.Write(raw); err != nil {
 				scanErr = err
 				return false
@@ -428,16 +465,16 @@ func (db *DB) buildRewrite(path string, transform func(record) (record, error), 
 	})
 	if scanErr != nil {
 		_ = mf.Close()
-		return nil, scanErr
+		return nil, nil, scanErr
 	}
 
 	if err := w.Flush(); err != nil {
 		_ = mf.Close()
-		return nil, err
+		return nil, nil, err
 	}
 	if err := mf.Sync(); err != nil {
 		_ = mf.Close()
-		return nil, err
+		return nil, nil, err
 	}
-	return newIdx, mf.Close()
+	return newIdx, expiredWithIX, mf.Close()
 }

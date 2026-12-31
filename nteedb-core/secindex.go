@@ -404,6 +404,8 @@ func (db *DB) write(key string, value []byte, explicit IndexValues, exp int64) e
 		}
 	}
 	db.writes++
+	db.hintClean = false
+	db.dirty = true
 	db.maybeWriteHint()
 	return nil
 }
@@ -453,15 +455,55 @@ func (db *DB) appendRecord(key string, value []byte, ix map[string]any, exp int6
 
 // applyRecordIndexes updates the primary index in a single B-tree traversal
 // and refreshes the secondary indexes using the replaced entry's previous ix.
+// Unchanged index entries on overwrite are skipped to avoid redundant B-tree
+// delete+insert churn.
 //
 // Locking: acquires nothing itself — db.mu must already be held by the caller.
 func (db *DB) applyRecordIndexes(key string, off int64, n, blobSize int32, ix map[string]any, exp int64) {
 	prev, replaced := db.pk.set(pkEntry{key: key, off: off, n: n, blobSize: blobSize, ix: ix, exp: exp})
-	if replaced && len(prev.ix) > 0 {
-		db.retractSecEntries(key, prev.ix)
+	if !replaced || len(prev.ix) == 0 {
+		if len(ix) > 0 {
+			db.insertSec(key, ix)
+		}
+		return
 	}
-	if len(ix) > 0 {
-		db.insertSec(key, ix)
+	if len(ix) == 0 {
+		db.retractSecEntries(key, prev.ix)
+		return
+	}
+	// Diff prev.ix vs ix: only retract removed/changed entries and insert
+	// added/changed entries.
+	for name, oldVal := range prev.ix {
+		si := db.secIndexes[name]
+		if si == nil {
+			continue
+		}
+		oldE, err := si.makeEntry(oldVal, key)
+		if err != nil {
+			continue
+		}
+		if newVal, still := ix[name]; still {
+			if newE, err := si.makeEntry(newVal, key); err == nil && si.valueEqual(oldE, newE) {
+				continue // unchanged in this index
+			}
+		}
+		si.remove(oldE)
+	}
+	for name, newVal := range ix {
+		si := db.secIndexes[name]
+		if si == nil {
+			continue
+		}
+		newE, err := si.makeEntry(newVal, key)
+		if err != nil {
+			continue
+		}
+		if oldVal, had := prev.ix[name]; had {
+			if oldE, err := si.makeEntry(oldVal, key); err == nil && si.valueEqual(oldE, newE) {
+				continue // already present with identical value
+			}
+		}
+		si.insert(newE)
 	}
 }
 
@@ -685,6 +727,32 @@ func (db *DB) retractSecEntries(key string, oldIX map[string]any) {
 			si.remove(se)
 		}
 	}
+}
+
+// buildSecFrom builds a fresh secondary-index map populated from pk. Safe to
+// run outside db.mu while the compaction gate is raised (db.indexDefs is
+// immutable and pk is a freshly built local tree).
+func (db *DB) buildSecFrom(pk *pkIndex) map[string]*secIndex {
+	out := make(map[string]*secIndex, len(db.indexDefs))
+	for _, def := range db.indexDefs {
+		out[def.Name] = newSecIndex(def)
+	}
+	if len(out) == 0 {
+		return out
+	}
+	pk.scan(func(e pkEntry) bool {
+		for name, val := range e.ix {
+			si := out[name]
+			if si == nil {
+				continue
+			}
+			if se, err := si.makeEntry(val, e.key); err == nil {
+				si.insert(se)
+			}
+		}
+		return true
+	})
+	return out
 }
 
 // rebuildSec rebuilds all secondary indexes from the ix values carried on

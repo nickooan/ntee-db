@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -13,17 +12,6 @@ import (
 )
 
 var jsonNull = json.RawMessage("null")
-
-type getmRow struct {
-	Key   string `json:"key"`
-	Found bool   `json:"found"`
-	Value any    `json:"value"`
-}
-
-type ixrecRow struct {
-	Key   string `json:"key"`
-	Value any    `json:"value"`
-}
 
 // parseTTLMillis parses an optional trailing ttlms token: a positive integer
 // number of milliseconds.
@@ -39,7 +27,7 @@ func parseTTLMillis(cmd, tok string) (time.Duration, error) {
 // (stream desync / oversized frame); ordinary command failures are written to
 // rw and return nil.
 func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connState) (quit bool, fatal error) {
-	cmd, args := splitCommand(line)
+	cmd, args := splitCommandBuf(line, st.argsArr[:0])
 
 	switch cmd {
 	// ---- session (no auth needed; same pre-auth allowlist as redis: AUTH,
@@ -103,15 +91,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		out := make([]getmRow, len(args))
-		for i, key := range args {
-			row := getmRow{Key: key, Found: found[i], Value: jsonNull}
-			if found[i] {
-				row.Value = jsonValue(values[i])
-			}
-			out[i] = row
-		}
-		return false, rw.ok(out)
+		return false, rw.okGetMany(args, values, found)
 
 	case "has":
 		if len(args) != 1 {
@@ -131,7 +111,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(nonNil(keys))
+		return false, rw.okStrings(keys)
 
 	case "ix":
 		name, val, limit, err := s.indexArgs(cmd, args, true)
@@ -142,7 +122,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(nonNil(keys))
+		return false, rw.okStrings(keys)
 
 	case "ixh":
 		name, val, _, err := s.indexArgs(cmd, args, false)
@@ -167,7 +147,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(nonNil(keys))
+		return false, rw.okStrings(keys)
 
 	case "ixr":
 		if len(args) != 3 {
@@ -185,7 +165,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(nonNil(keys))
+		return false, rw.okStrings(keys)
 
 	case "ixrec":
 		name, val, limit, err := s.indexArgs(cmd, args, true)
@@ -200,14 +180,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("%v", err)
 		}
-		out := make([]ixrecRow, 0, len(keys))
-		for i, key := range keys {
-			if !found[i] {
-				continue // deleted between the index read and the value read
-			}
-			out = append(out, ixrecRow{Key: key, Value: jsonValue(values[i])})
-		}
-		return false, rw.ok(out)
+		return false, rw.okIxRec(keys, values, found)
 
 	// ---- writes (serialized by the core's write lock) ----
 	case "put":
@@ -217,12 +190,13 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		var value []byte
 		if n, err := strconv.Atoi(args[1]); err == nil && len(args) == 2 {
 			// length-prefixed form: the data block follows
-			value, err = readData(r, n, s.cfg.MaxValue)
+			value, err = readDataBuf(r, n, s.cfg.MaxValue, &st.dataBuf)
 			if err != nil {
 				return false, err // stream position unknown → fatal
 			}
 		} else {
-			value = bytes.Clone(restAfterTokens(line, 2))
+			// db.Put never retains value past return, so no copy is needed.
+			value = restAfterTokens(line, 2)
 		}
 		if err := s.db.Put(args[0], value); err != nil {
 			return false, rw.fail("%v", err)
@@ -242,7 +216,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err != nil {
 			return false, rw.fail("usage: putex <pk> <ttlms> <nbytes>")
 		}
-		value, err := readData(r, n, s.cfg.MaxValue)
+		value, err := readDataBuf(r, n, s.cfg.MaxValue, &st.dataBuf)
 		if err != nil {
 			return false, err // stream position unknown → fatal
 		}
@@ -271,11 +245,11 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 				ttl = append(ttl, d)
 			}
 		}
-		ixRaw, err := readData(r, ixLen, s.cfg.MaxValue)
+		ixRaw, err := readDataBuf(r, ixLen, s.cfg.MaxValue, &st.ixBuf)
 		if err != nil {
 			return false, err
 		}
-		value, err := readData(r, valLen, s.cfg.MaxValue)
+		value, err := readDataBuf(r, valLen, s.cfg.MaxValue, &st.dataBuf)
 		if err != nil {
 			return false, err
 		}
@@ -413,10 +387,10 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		})
 
 	case "dropped":
-		return false, rw.ok(nonNil(s.db.DroppedIndexes()))
+		return false, rw.okStrings(s.db.DroppedIndexes())
 
 	case "prospective":
-		return false, rw.ok(nonNil(s.db.ProspectiveIndexes()))
+		return false, rw.okStrings(s.db.ProspectiveIndexes())
 
 	// ---- admin (write lock held for a long time) ----
 	case "compact":
@@ -426,7 +400,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err := s.db.Compact(); err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(true)
+		return false, rw.okTrue()
 
 	case "reindex":
 		if err := st.requireAdmin(cmd); err != nil {
@@ -435,7 +409,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 		if err := s.db.Reindex(); err != nil {
 			return false, rw.fail("%v", err)
 		}
-		return false, rw.ok(true)
+		return false, rw.okTrue()
 
 	case "relieve":
 		// Explicit operator action: unconditional blob rewrite (the policy
@@ -447,7 +421,7 @@ func (s *Server) dispatch(rw respWriter, r *bufio.Reader, line []byte, st *connS
 			return false, rw.fail("%v", err)
 		}
 		s.blobCompacts.Add(1)
-		return false, rw.ok(true)
+		return false, rw.okTrue()
 	}
 
 	return false, rw.fail("unknown command %q", cmd)

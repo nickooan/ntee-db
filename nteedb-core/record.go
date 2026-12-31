@@ -87,11 +87,12 @@ func appendRecordJSON(dst []byte, r record) ([]byte, error) {
 	dst = appendJSONString(dst, r.Key)
 
 	if len(r.Value) > 0 {
-		if utf8.Valid(r.Value) {
-			dst = append(dst, `,"s":`...)
-			dst = appendJSONBytesString(dst, r.Value)
-		} else {
-			dst = append(dst, `,"v":"`...)
+		saved := dst
+		dst = append(dst, `,"s":`...)
+		var ok bool
+		dst, ok = appendJSONBytesStringChecked(dst, r.Value)
+		if !ok {
+			dst = append(saved, `,"v":"`...)
 			dst = base64.StdEncoding.AppendEncode(dst, r.Value)
 			dst = append(dst, '"')
 		}
@@ -242,9 +243,12 @@ func appendJSONString(dst []byte, s string) []byte {
 	return dst
 }
 
-// appendJSONBytesString appends valid UTF-8 bytes b as a JSON string literal
-// without converting b to a Go string first.
-func appendJSONBytesString(dst []byte, b []byte) []byte {
+// appendJSONBytesStringChecked validates that b is valid UTF-8 and appends it
+// as a JSON string literal in a single pass without converting b to a string.
+// If b contains invalid UTF-8, it returns (dst, false) so the caller can fall
+// back to base64 encoding.
+func appendJSONBytesStringChecked(dst []byte, b []byte) ([]byte, bool) {
+	origLen := len(dst)
 	dst = append(dst, '"')
 	start := 0
 	for i := 0; i < len(b); {
@@ -276,6 +280,9 @@ func appendJSONBytesString(dst []byte, b []byte) []byte {
 			continue
 		}
 		r, size := utf8.DecodeRune(b[i:])
+		if r == utf8.RuneError && size == 1 {
+			return dst[:origLen], false
+		}
 		if r == '\u2028' || r == '\u2029' {
 			if start < i {
 				dst = append(dst, b[start:i]...)
@@ -292,7 +299,7 @@ func appendJSONBytesString(dst []byte, b []byte) []byte {
 		dst = append(dst, b[start:]...)
 	}
 	dst = append(dst, '"')
-	return dst
+	return dst, true
 }
 
 // unmarshalRecord decodes a single JSON record line, normalizing the value back
@@ -523,44 +530,229 @@ func scanJSONString(b []byte, start int) (end int, hasEsc bool, ok bool) {
 }
 
 // unescapeJSONStringBytes decodes the interior bytes of a JSON string directly
-// into a newly allocated []byte. Returns ok == false if a \uXXXX escape or
-// invalid escape is encountered (caller falls back to encoding/json).
+// into a newly allocated []byte using SIMD bytes.IndexByte + chunk copies.
+// Returns ok == false if a \uXXXX escape or invalid escape is encountered
+// (caller falls back to encoding/json).
 func unescapeJSONStringBytes(src []byte) ([]byte, bool) {
-	if bytes.IndexByte(src, '\\') < 0 {
+	idx := bytes.IndexByte(src, '\\')
+	if idx < 0 {
 		out := make([]byte, len(src))
 		copy(out, src)
 		return out, true
 	}
-	out := make([]byte, 0, len(src))
-	for i := 0; i < len(src); i++ {
-		c := src[i]
-		if c != '\\' {
-			out = append(out, c)
-			continue
-		}
+	out := make([]byte, len(src))
+	w := copy(out, src[:idx])
+	i := idx
+	for i < len(src) {
 		i++
 		if i >= len(src) {
 			return nil, false
 		}
 		switch src[i] {
 		case '"', '\\', '/':
-			out = append(out, src[i])
+			out[w] = src[i]
 		case 'b':
-			out = append(out, '\b')
+			out[w] = '\b'
 		case 'f':
-			out = append(out, '\f')
+			out[w] = '\f'
 		case 'n':
-			out = append(out, '\n')
+			out[w] = '\n'
 		case 'r':
-			out = append(out, '\r')
+			out[w] = '\r'
 		case 't':
-			out = append(out, '\t')
+			out[w] = '\t'
 		default:
 			// Includes \uXXXX (surrogates, control chars): fall back to encoding/json.
 			return nil, false
 		}
+		w++
+		i++
+		if i >= len(src) {
+			break
+		}
+		next := bytes.IndexByte(src[i:], '\\')
+		if next < 0 {
+			w += copy(out[w:], src[i:])
+			break
+		}
+		if next > 0 {
+			w += copy(out[w:], src[i:i+next])
+			i += next
+		}
 	}
-	return out, true
+	return out[:w], true
+}
+
+// parseRecordMetaFast decodes ONLY the metadata fields needed for log replay
+// (Key, Deleted, Blob, IX, Exp) without reflection or allocating/unescaping
+// the value payload ("s" or "v"). String fields are still syntax-checked so
+// torn/corrupt lines fall back to unmarshalRecord (which rejects them).
+func parseRecordMetaFast(line []byte) (record, bool) {
+	n := len(line)
+	if n < 2 || line[0] != '{' || line[n-1] != '}' {
+		return record{}, false
+	}
+	var r record
+	i := 1
+	for i < n-1 {
+		if line[i] != '"' {
+			return record{}, false
+		}
+		kEnd, kEsc, ok := scanJSONString(line, i)
+		if !ok || kEsc || kEnd+1 >= n || line[kEnd+1] != ':' {
+			return record{}, false
+		}
+		key := line[i+1 : kEnd]
+		i = kEnd + 2
+		if i >= n {
+			return record{}, false
+		}
+		switch string(key) {
+		case "k":
+			if line[i] != '"' {
+				return record{}, false
+			}
+			vEnd, vEsc, ok := scanJSONString(line, i)
+			if !ok {
+				return record{}, false
+			}
+			if !vEsc {
+				r.Key = string(line[i+1 : vEnd])
+			} else {
+				ub, uok := unescapeJSONStringBytes(line[i+1 : vEnd])
+				if !uok {
+					return record{}, false
+				}
+				r.Key = string(ub)
+			}
+			i = vEnd + 1
+		case "s", "v":
+			// Skip payload without unescaping or allocating.
+			if line[i] != '"' {
+				return record{}, false
+			}
+			vEnd, _, ok := scanJSONString(line, i)
+			if !ok {
+				return record{}, false
+			}
+			i = vEnd + 1
+		case "b":
+			br, nextI, ok := parseBlobRefFast(line, i)
+			if !ok {
+				return record{}, false
+			}
+			r.Blob = &br
+			i = nextI
+		case "del":
+			if i+4 <= n && string(line[i:i+4]) == "true" {
+				r.Deleted = true
+				i += 4
+			} else if i+5 <= n && string(line[i:i+5]) == "false" {
+				i += 5
+			} else {
+				return record{}, false
+			}
+		case "ix":
+			ix, nextI, ok := parseHintIXFast(line, i)
+			if !ok {
+				return record{}, false
+			}
+			r.IX = ix
+			i = nextI
+		case "exp":
+			v, nextI, ok := parseJSONInt64(line, i)
+			if !ok {
+				return record{}, false
+			}
+			r.Exp = v
+			i = nextI
+		case "c":
+			if i+4 <= n && string(line[i:i+4]) == "true" {
+				r.Counter = true
+				i += 4
+			} else if i+5 <= n && string(line[i:i+5]) == "false" {
+				i += 5
+			} else {
+				return record{}, false
+			}
+		default:
+			nextI, ok := skipJSONValue(line, i)
+			if !ok {
+				return record{}, false
+			}
+			i = nextI
+		}
+		if i < n-1 {
+			if line[i] != ',' {
+				return record{}, false
+			}
+			i++
+		}
+	}
+	return r, i == n-1
+}
+
+// canRawCopyLine checks in O(len(key)) whether a compact JSONL line can be
+// copied verbatim during Compact without scanning the inline value payload for
+// legacy "v", stray "ix", or unknown-size "b" fields.
+func canRawCopyLine(line []byte, hasIX, blobSizesKnown bool) bool {
+	n := len(line)
+	if n < 7 || line[n-1] != '}' || string(line[:6]) != `{"k":"` {
+		return false
+	}
+	kEnd, _, ok := scanJSONString(line, 5)
+	if !ok {
+		return false
+	}
+	i := kEnd + 1
+	if i == n-1 {
+		return true // empty value: {"k":"..."}
+	}
+	if line[i] != ',' {
+		return false
+	}
+	i++
+	// Immediately after "k", compact records emitted by appendRecordJSON or
+	// json.Marshal(record) place "s", "v", "b", "ix", "c", or "exp" in order.
+	if i+5 <= n && string(line[i:i+5]) == `"s":"` {
+		if !blobSizesKnown {
+			// Cannot have both "s" and "b" in a valid record; safe.
+		}
+		if hasIX {
+			// Caller already verified allIXKnown(e.ix); no "v" can follow "s".
+			return true
+		}
+		// No active ix: verify the line ends right after "s" (with only
+		// optional "c":true and/or "exp":<digits> trailing), so no stray "ix"
+		// field is hidden after the value.
+		end := n - 1 // points at closing '}'
+		// Strip optional trailing ,"exp":<digits>
+		if end > i+5 {
+			j := end
+			for j > i+5 && line[j-1] >= '0' && line[j-1] <= '9' {
+				j--
+			}
+			if j < end && j >= 7 && string(line[j-7:j]) == `,"exp":` {
+				end = j - 7
+			}
+		}
+		// Strip optional trailing ,"c":true
+		if end >= 9 && string(line[end-9:end]) == `,"c":true` {
+			end -= 9
+		}
+		return end > i+5 && line[end-1] == '"'
+	}
+	if i+5 <= n && string(line[i:i+5]) == `"b":{` {
+		if !blobSizesKnown {
+			return false
+		}
+		if hasIX {
+			return true
+		}
+		return !bytes.Contains(line[i:], []byte(`"ix":`))
+	}
+	// Legacy "v": or unusual field order falls back to full decode/encode.
+	return false
 }
 
 // parseBlobRefFast parses a compact {"o":...,"n":...,"g":...} object at b[i].

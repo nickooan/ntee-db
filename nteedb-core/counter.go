@@ -290,10 +290,12 @@ func (db *DB) counterUpdate(key string, createExp int64, step func(cur int64) (n
 				if _, err := db.patcher.WriteAt(cbuf[:], e.off+int64(valStart)); err != nil {
 					return 0, false, err
 				}
+				db.dirty = true
 				if db.opts.SyncEveryWrite {
 					if err := db.patcher.Sync(); err != nil {
 						return 0, false, err
 					}
+					db.dirty = false
 				}
 				return next, true, nil
 			}
@@ -334,6 +336,8 @@ func (db *DB) incrAppend(key string, v int64, exp int64) error {
 		return err
 	}
 	db.writes++
+	db.hintClean = false
+	db.dirty = true
 	db.maybeWriteHint()
 	return nil
 }

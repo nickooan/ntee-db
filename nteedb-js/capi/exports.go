@@ -13,6 +13,7 @@ package main
 
 /*
 #include <stdlib.h>
+#include <string.h>
 */
 import "C"
 
@@ -20,7 +21,10 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"sync"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	nteedb "github.com/nickooan/ntee-db/nteedb-core"
@@ -37,6 +41,9 @@ type capiEnvelope struct {
 
 var (
 	emptyReplyBytes      = []byte(`{}`)
+	trueReplyBytes       = []byte(`{"result":true}`)
+	falseReplyBytes      = []byte(`{"result":false}`)
+	intReplyPrefixBytes  = []byte(`{"result":`)
 	notFoundJSONBytes    = []byte(`{"result":{"found":false}}`)
 	emptyFoundJSONBytes  = []byte(`{"result":{"found":true}}`)
 	foundJSONPrefixBytes = []byte(`{"result":{"found":true,"json":`)
@@ -44,6 +51,30 @@ var (
 	foundJSONSuffixBytes = []byte(`}}`)
 	foundBinSuffixBytes  = []byte(`"}}`)
 )
+
+// replyBufPool recycles Go byte buffers used to assemble multi-item JSON
+// replies before the single copy into C memory.
+var replyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 4096)
+		return &b
+	},
+}
+
+const maxPooledReplyBuf = 1 << 20
+
+// cSlice returns a zero-copy []byte view of a NUL-terminated C string. The
+// view is only valid for the duration of the FFI call and must not be retained.
+func cSlice(p *C.char) []byte {
+	if p == nil {
+		return nil
+	}
+	n := C.strlen(p)
+	if n == 0 {
+		return nil
+	}
+	return unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n))
+}
 
 // cBytes copies b into a NUL-terminated C malloc buffer without an
 // intermediate Go string copy. Caller frees with nteedb_free.
@@ -53,6 +84,181 @@ func cBytes(b []byte) *C.char {
 	copy(dst, b)
 	dst[len(b)] = 0
 	return (*C.char)(p)
+}
+
+func replyBool(v bool) *C.char {
+	if v {
+		return cBytes(trueReplyBytes)
+	}
+	return cBytes(falseReplyBytes)
+}
+
+func replyInt64(v int64) *C.char {
+	var buf [48]byte
+	b := append(buf[:0], intReplyPrefixBytes...)
+	b = strconv.AppendInt(b, v, 10)
+	b = append(b, '}')
+	return cBytes(b)
+}
+
+const hexDigits = "0123456789abcdef"
+
+func appendJSONString(dst []byte, s string) []byte {
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b >= 0x20 && b != '"' && b != '\\' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '"':
+				dst = append(dst, '\\', '"')
+			case '\\':
+				dst = append(dst, '\\', '\\')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0x0f])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\ufffd`...)
+			i++
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = append(dst, `\u202`...)
+			dst = append(dst, hexDigits[c&0x0f])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	dst = append(dst, '"')
+	return dst
+}
+
+// replyStrings encodes {"result":["k1","k2",...]} directly without reflection.
+func replyStrings(keys []string) *C.char {
+	if len(keys) == 0 {
+		return cBytes([]byte(`{"result":[]}`))
+	}
+	bp := replyBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	buf = append(buf, `{"result":[`...)
+	for i, k := range keys {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = appendJSONString(buf, k)
+	}
+	buf = append(buf, "]}"...)
+	out := cBytes(buf)
+	if cap(buf) <= maxPooledReplyBuf {
+		*bp = buf[:0]
+		replyBufPool.Put(bp)
+	}
+	return out
+}
+
+func appendInlineValFields(dst []byte, v []byte) []byte {
+	if len(v) == 0 {
+		return dst
+	}
+	if json.Valid(v) {
+		dst = append(dst, `,"json":`...)
+		return append(dst, v...)
+	}
+	dst = append(dst, `,"v":"`...)
+	dst = base64.StdEncoding.AppendEncode(dst, v)
+	return append(dst, '"')
+}
+
+// replyGetMany encodes the getMany JSON envelope directly without intermediate
+// struct slices, reflection, or json.compact rescanning.
+func replyGetMany(values [][]byte, found []bool) *C.char {
+	if len(values) == 0 {
+		return cBytes([]byte(`{"result":[]}`))
+	}
+	bp := replyBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	buf = append(buf, `{"result":[`...)
+	for i := range values {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		if !found[i] {
+			buf = append(buf, `{"found":false}`...)
+			continue
+		}
+		buf = append(buf, `{"found":true`...)
+		buf = appendInlineValFields(buf, values[i])
+		buf = append(buf, '}')
+	}
+	buf = append(buf, "]}"...)
+	out := cBytes(buf)
+	if cap(buf) <= maxPooledReplyBuf {
+		*bp = buf[:0]
+		replyBufPool.Put(bp)
+	}
+	return out
+}
+
+// replyRecords encodes the {key, found, json|v} records envelope directly
+// without intermediate struct slices, reflection, or json.compact rescanning.
+func replyRecords(keys []string, values [][]byte, found []bool) *C.char {
+	if len(keys) == 0 {
+		return cBytes([]byte(`{"result":[]}`))
+	}
+	bp := replyBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	buf = append(buf, `{"result":[`...)
+	for i, k := range keys {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, `{"key":`...)
+		buf = appendJSONString(buf, k)
+		if !found[i] {
+			buf = append(buf, `,"found":false}`...)
+			continue
+		}
+		buf = append(buf, `,"found":true`...)
+		buf = appendInlineValFields(buf, values[i])
+		buf = append(buf, '}')
+	}
+	buf = append(buf, "]}"...)
+	out := cBytes(buf)
+	if cap(buf) <= maxPooledReplyBuf {
+		*bp = buf[:0]
+		replyBufPool.Put(bp)
+	}
+	return out
 }
 
 // reply marshals a JSON envelope and returns it as a C string (caller frees).
@@ -131,12 +337,12 @@ func nteedb_put(h C.uint, key *C.char, val *C.uchar, valLen C.int, ixJSON *C.cha
 	if valLen > 0 {
 		value = unsafe.Slice((*byte)(unsafe.Pointer(val)), int(valLen))
 	}
-	ixStr := C.GoString(ixJSON)
-	if ixStr == "" {
+	ixBytes := cSlice(ixJSON)
+	if len(ixBytes) == 0 {
 		return reply(nil, db.Put(C.GoString(key), value, ttlArg(ttlMillis)...))
 	}
 	var ix map[string]any
-	if err := json.Unmarshal([]byte(ixStr), &ix); err != nil {
+	if err := json.Unmarshal(ixBytes, &ix); err != nil {
 		return reply(nil, err)
 	}
 	return reply(nil, db.PutIndexed(C.GoString(key), value, ix, ttlArg(ttlMillis)...))
@@ -157,7 +363,7 @@ func nteedb_incr(h C.uint, key *C.char, delta C.longlong, ttlMillis C.longlong) 
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(v, nil)
+	return replyInt64(v)
 }
 
 // nteedb_topup atomically adds up to amount (>= 0) to the counter at key,
@@ -174,7 +380,7 @@ func nteedb_topup(h C.uint, key *C.char, amount C.longlong, max C.longlong, ttlM
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(over, nil)
+	return replyInt64(over)
 }
 
 // nteedb_take atomically subtracts amount (>= 0) from the counter at key only
@@ -191,49 +397,7 @@ func nteedb_take(h C.uint, key *C.char, amount C.longlong, left C.longlong, ttlM
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(ok, nil)
-}
-
-// valJSON is one value on the inline-JSON read path. A value that is valid JSON
-// is spliced verbatim into JSON (no escaping) so the JS envelope parse yields
-// the object directly; binary / non-JSON falls back to base64.
-type valJSON struct {
-	Found bool            `json:"found"`
-	JSON  json.RawMessage `json:"json,omitempty"`
-	V     string          `json:"v,omitempty"`
-}
-
-func encodeValJSON(v []byte, found bool) valJSON {
-	rec := valJSON{Found: found}
-	if found {
-		if json.Valid(v) {
-			rec.JSON = json.RawMessage(v)
-		} else {
-			rec.V = base64.StdEncoding.EncodeToString(v)
-		}
-	}
-	return rec
-}
-
-// recordJSON is one {key, value} row on the records-by-query read path: the key
-// plus the same inline-JSON value encoding as valJSON. Lets a records search
-// return keys + values in a single FFI crossing (index walk + batched read),
-// instead of a separate keys query followed by getMany.
-type recordJSON struct {
-	Key   string          `json:"key"`
-	Found bool            `json:"found"`
-	JSON  json.RawMessage `json:"json,omitempty"`
-	V     string          `json:"v,omitempty"`
-}
-
-// encodeRecords zips keys with their read values into records, aligned to keys.
-func encodeRecords(keys []string, values [][]byte, found []bool) []recordJSON {
-	out := make([]recordJSON, len(keys))
-	for i, k := range keys {
-		vj := encodeValJSON(values[i], found[i])
-		out[i] = recordJSON{Key: k, Found: vj.Found, JSON: vj.JSON, V: vj.V}
-	}
-	return out
+	return replyBool(ok)
 }
 
 // readRecordsReply resolves keys to values and marshals the record envelope.
@@ -245,7 +409,7 @@ func readRecordsReply(db *nteedb.DB, keys []string, err error) *C.char {
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(encodeRecords(keys, values, found), nil)
+	return replyRecords(keys, values, found)
 }
 
 //export nteedb_get_json
@@ -293,18 +457,14 @@ func nteedb_get_many_json(h C.uint, keysJSON *C.char) *C.char {
 		return reply(nil, errInvalidHandle)
 	}
 	var keys []string
-	if err := json.Unmarshal([]byte(C.GoString(keysJSON)), &keys); err != nil {
+	if err := json.Unmarshal(cSlice(keysJSON), &keys); err != nil {
 		return reply(nil, err)
 	}
 	values, found, err := db.GetMany(keys)
 	if err != nil {
 		return reply(nil, err)
 	}
-	out := make([]valJSON, len(keys))
-	for i := range keys {
-		out[i] = encodeValJSON(values[i], found[i])
-	}
-	return reply(out, nil)
+	return replyGetMany(values, found)
 }
 
 //export nteedb_has
@@ -313,7 +473,7 @@ func nteedb_has(h C.uint, key *C.char) *C.char {
 	if db == nil {
 		return reply(nil, errInvalidHandle)
 	}
-	return reply(db.Has(C.GoString(key)), nil)
+	return replyBool(db.Has(C.GoString(key)))
 }
 
 //export nteedb_stats
@@ -351,7 +511,7 @@ func nteedb_put_batch(h C.uint, itemsJSON *C.char) *C.char {
 		return reply(nil, errInvalidHandle)
 	}
 	var jitems []jsonBatchItem
-	if err := json.Unmarshal([]byte(C.GoString(itemsJSON)), &jitems); err != nil {
+	if err := json.Unmarshal(cSlice(itemsJSON), &jitems); err != nil {
 		return reply(nil, err)
 	}
 	items := make([]nteedb.PutItem, len(jitems))
@@ -370,7 +530,7 @@ func nteedb_put_batch(h C.uint, itemsJSON *C.char) *C.char {
 	if err := db.PutBatch(items); err != nil {
 		return reply(nil, err)
 	}
-	return reply(len(items), nil)
+	return replyInt64(int64(len(items)))
 }
 
 // binBatchItem is one PutBatch record on the binary-batch boundary: only the
@@ -390,7 +550,7 @@ func nteedb_put_batch_bin(h C.uint, metaJSON *C.char, blob *C.uchar, blobLen C.i
 		return reply(nil, errInvalidHandle)
 	}
 	var metas []binBatchItem
-	if err := json.Unmarshal([]byte(C.GoString(metaJSON)), &metas); err != nil {
+	if err := json.Unmarshal(cSlice(metaJSON), &metas); err != nil {
 		return reply(nil, err)
 	}
 	if blobLen < 0 {
@@ -417,7 +577,7 @@ func nteedb_put_batch_bin(h C.uint, metaJSON *C.char, blob *C.uchar, blobLen C.i
 	if err := db.PutBatch(items); err != nil {
 		return reply(nil, err)
 	}
-	return reply(len(items), nil)
+	return replyInt64(int64(len(items)))
 }
 
 //export nteedb_prefix_scan
@@ -430,7 +590,7 @@ func nteedb_prefix_scan(h C.uint, prefix *C.char) *C.char {
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(emptyIfNil(keys), nil)
+	return replyStrings(keys)
 }
 
 //export nteedb_by_index
@@ -440,14 +600,14 @@ func nteedb_by_index(h C.uint, name *C.char, valJSON *C.char, limit C.int) *C.ch
 		return reply(nil, errInvalidHandle)
 	}
 	var val any
-	if err := json.Unmarshal([]byte(C.GoString(valJSON)), &val); err != nil {
+	if err := json.Unmarshal(cSlice(valJSON), &val); err != nil {
 		return reply(nil, err)
 	}
 	keys, err := db.ByIndex(C.GoString(name), val, int(limit))
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(emptyIfNil(keys), nil)
+	return replyStrings(keys)
 }
 
 //export nteedb_by_index_records_json
@@ -457,7 +617,7 @@ func nteedb_by_index_records_json(h C.uint, name *C.char, valJSONStr *C.char, li
 		return reply(nil, errInvalidHandle)
 	}
 	var val any
-	if err := json.Unmarshal([]byte(C.GoString(valJSONStr)), &val); err != nil {
+	if err := json.Unmarshal(cSlice(valJSONStr), &val); err != nil {
 		return reply(nil, err)
 	}
 	keys, err := db.ByIndex(C.GoString(name), val, int(limit))
@@ -491,14 +651,14 @@ func nteedb_by_index_has(h C.uint, name *C.char, valJSON *C.char) *C.char {
 		return reply(nil, errInvalidHandle)
 	}
 	var val any
-	if err := json.Unmarshal([]byte(C.GoString(valJSON)), &val); err != nil {
+	if err := json.Unmarshal(cSlice(valJSON), &val); err != nil {
 		return reply(nil, err)
 	}
 	ok, err := db.ByIndexHas(C.GoString(name), val)
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(ok, nil)
+	return replyBool(ok)
 }
 
 //export nteedb_by_index_prefix
@@ -511,7 +671,7 @@ func nteedb_by_index_prefix(h C.uint, name *C.char, prefix *C.char, limit C.int)
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(emptyIfNil(keys), nil)
+	return replyStrings(keys)
 }
 
 //export nteedb_by_index_range
@@ -521,17 +681,17 @@ func nteedb_by_index_range(h C.uint, name *C.char, loJSON *C.char, hiJSON *C.cha
 		return reply(nil, errInvalidHandle)
 	}
 	var lo, hi any
-	if err := json.Unmarshal([]byte(C.GoString(loJSON)), &lo); err != nil {
+	if err := json.Unmarshal(cSlice(loJSON), &lo); err != nil {
 		return reply(nil, err)
 	}
-	if err := json.Unmarshal([]byte(C.GoString(hiJSON)), &hi); err != nil {
+	if err := json.Unmarshal(cSlice(hiJSON), &hi); err != nil {
 		return reply(nil, err)
 	}
 	keys, err := db.ByIndexRange(C.GoString(name), lo, hi)
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(emptyIfNil(keys), nil)
+	return replyStrings(keys)
 }
 
 //export nteedb_remove_by_pk_less
@@ -544,7 +704,7 @@ func nteedb_remove_by_pk_less(h C.uint, cutoff *C.char) *C.char {
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(n, nil)
+	return replyInt64(int64(n))
 }
 
 //export nteedb_remove_by_pk_greater
@@ -557,7 +717,7 @@ func nteedb_remove_by_pk_greater(h C.uint, cutoff *C.char) *C.char {
 	if err != nil {
 		return reply(nil, err)
 	}
-	return reply(n, nil)
+	return replyInt64(int64(n))
 }
 
 //export nteedb_compact
@@ -628,7 +788,7 @@ func nteedb_dropped_indexes(h C.uint) *C.char {
 	if db == nil {
 		return reply(nil, errInvalidHandle)
 	}
-	return reply(emptyIfNil(db.DroppedIndexes()), nil)
+	return replyStrings(db.DroppedIndexes())
 }
 
 //export nteedb_prospective_indexes
@@ -637,18 +797,10 @@ func nteedb_prospective_indexes(h C.uint) *C.char {
 	if db == nil {
 		return reply(nil, errInvalidHandle)
 	}
-	return reply(emptyIfNil(db.ProspectiveIndexes()), nil)
+	return replyStrings(db.ProspectiveIndexes())
 }
 
 //export nteedb_free
 func nteedb_free(p unsafe.Pointer) {
 	C.free(p)
-}
-
-// emptyIfNil ensures a nil slice marshals to [] (not null) for the JS side.
-func emptyIfNil(s []string) []string {
-	if s == nil {
-		return []string{}
-	}
-	return s
 }

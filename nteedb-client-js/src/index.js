@@ -57,13 +57,47 @@ function indexValueToken(name, val) {
   return val
 }
 
+const decodeGet = (env) => (env.found ? decodeValue(env.result) : null)
+
+const decodeGetMany = (env) => {
+  const rows = env.result
+  const n = rows.length
+  const out = new Array(n)
+  for (let i = 0; i < n; i++) {
+    const row = rows[i]
+    out[i] = row.found ? decodeValue(row.value) : null
+  }
+  return out
+}
+
+const decodeIxRec = (env) => {
+  const rows = env.result
+  const n = rows.length
+  const out = new Array(n)
+  for (let i = 0; i < n; i++) {
+    const row = rows[i]
+    out[i] = { key: row.key, value: decodeValue(row.value) }
+  }
+  return out
+}
+
+const identityEnv = (env) => env
+
 export class NteeClient {
   #socket
   #pending = [] // FIFO of {command, resolve, reject, decode}
   #pendingHead = 0 // head pointer for amortized O(1) dequeue under pipelining
   #chunks = [] // buffered incoming chunks awaiting a newline
+  #corked = false
   #closed = false
   #closeError = null
+
+  #uncork = () => {
+    this.#corked = false
+    if (!this.#closed && !this.#socket.destroyed) {
+      this.#socket.uncork()
+    }
+  }
 
   /** Server info from the hello handshake at connect (or the latest hello()/
    * auth()): {server, version, auth, indexes?}. indexes is present only once
@@ -239,13 +273,21 @@ export class NteeClient {
     this.#socket.destroy() // 'close' rejects all pending
   }
 
-  /** Write one contiguous frame and register its response slot. */
+  /** Write one contiguous frame (Buffer or string) and register its response
+   * slot. Coalesces commands queued in the same synchronous tick via cork() +
+   * nextTick(uncork) so pipelined bursts flush in a single writev/TCP write
+   * with zero added latency for unpipelined calls. */
   #send(command, frame, decode) {
     if (this.#closed) {
       return Promise.reject(new NteeConnectionError("nteedb: client is closed"))
     }
     return new Promise((resolve, reject) => {
       this.#pending.push({ command, resolve, reject, decode })
+      if (!this.#corked) {
+        this.#corked = true
+        this.#socket.cork()
+        process.nextTick(this.#uncork)
+      }
       this.#socket.write(frame)
     })
   }
@@ -253,7 +295,7 @@ export class NteeClient {
   #cmd(command, args = [], decode) {
     const line =
       args.length === 0 ? `${command}\r\n` : `${command} ${args.join(" ")}\r\n`
-    return this.#send(command, Buffer.from(line), decode)
+    return this.#send(command, line, decode)
   }
 
   // ---- session ----
@@ -295,7 +337,7 @@ export class NteeClient {
    * command) — also useful to keep an idle connection inside the server's
    * idle timeout (5 minutes by default). */
   ping() {
-    return this.#cmd("ping")
+    return this.#send("ping", "ping\r\n")
   }
 
   /** Graceful disconnect: sends quit, awaits the acknowledgment and the
@@ -310,7 +352,7 @@ export class NteeClient {
       }, 1000).unref()
     })
     try {
-      await this.#cmd("quit")
+      await this.#send("quit", "quit\r\n")
     } catch {
       // The server may close before the response is read; that's still a
       // successful quit.
@@ -331,9 +373,7 @@ export class NteeClient {
    * with incr(key, 0) instead. */
   get(key) {
     assertToken("key", key)
-    return this.#cmd("get", [key], (env) =>
-      env.found ? decodeValue(env.result) : null,
-    )
+    return this.#send("get", `get ${key}\r\n`, decodeGet)
   }
 
   /** Get many values in one round trip, aligned to keys: each entry is the
@@ -342,23 +382,21 @@ export class NteeClient {
     if (!Array.isArray(keys) || keys.length === 0) {
       throw new TypeError("nteedb: getMany expects a non-empty array of keys")
     }
-    for (const k of keys) assertToken("key", k)
-    return this.#cmd("getm", keys, (env) =>
-      env.result.map((row) => (row.found ? decodeValue(row.value) : null)),
-    )
+    for (let i = 0; i < keys.length; i++) assertToken("key", keys[i])
+    return this.#cmd("getm", keys, decodeGetMany)
   }
 
   /** Whether key exists. */
   has(key) {
     assertToken("key", key)
-    return this.#cmd("has", [key])
+    return this.#send("has", `has ${key}\r\n`)
   }
 
   /** Sorted primary keys with the given prefix ("" or omitted = all keys). */
   prefixScan(prefix = "") {
-    if (prefix === "") return this.#cmd("scan")
+    if (prefix === "") return this.#send("scan", "scan\r\n")
     assertToken("prefix", prefix)
-    return this.#cmd("scan", [prefix])
+    return this.#send("scan", `scan ${prefix}\r\n`)
   }
 
   /** Primary keys whose index value equals val. limit: 0 = all ascending,
@@ -366,15 +404,16 @@ export class NteeClient {
   secIndex(name, val, limit = 0) {
     assertToken("index", name)
     assertSafeInt("limit", limit)
-    const args = [name, indexValueToken("value", val)]
-    if (limit !== 0) args.push(String(limit))
-    return this.#cmd("ix", args)
+    const tok = indexValueToken("value", val)
+    const line =
+      limit !== 0 ? `ix ${name} ${tok} ${limit}\r\n` : `ix ${name} ${tok}\r\n`
+    return this.#send("ix", line)
   }
 
   /** Whether any record carries val in the index. */
   secIndexHas(name, val) {
     assertToken("index", name)
-    return this.#cmd("ixh", [name, indexValueToken("value", val)])
+    return this.#send("ixh", `ixh ${name} ${indexValueToken("value", val)}\r\n`)
   }
 
   /** Keys whose string index value starts with prefix. The limit applies
@@ -384,19 +423,20 @@ export class NteeClient {
     assertToken("index", name)
     assertToken("prefix", prefix)
     assertSafeInt("limit", limit)
-    const args = [name, prefix]
-    if (limit !== 0) args.push(String(limit))
-    return this.#cmd("ixp", args)
+    const line =
+      limit !== 0
+        ? `ixp ${name} ${prefix} ${limit}\r\n`
+        : `ixp ${name} ${prefix}\r\n`
+    return this.#send("ixp", line)
   }
 
   /** Keys whose index value is in [lo, hi], inclusive on both ends. */
   secIndexRange(name, lo, hi) {
     assertToken("index", name)
-    return this.#cmd("ixr", [
-      name,
-      indexValueToken("lo", lo),
-      indexValueToken("hi", hi),
-    ])
+    return this.#send(
+      "ixr",
+      `ixr ${name} ${indexValueToken("lo", lo)} ${indexValueToken("hi", hi)}\r\n`,
+    )
   }
 
   /** Like secIndex but returns [{key, value}] rows with decoded values.
@@ -405,14 +445,12 @@ export class NteeClient {
   secIndexRecords(name, val, limit = 0) {
     assertToken("index", name)
     assertSafeInt("limit", limit)
-    const args = [name, indexValueToken("value", val)]
-    if (limit !== 0) args.push(String(limit))
-    return this.#cmd("ixrec", args, (env) =>
-      env.result.map((row) => ({
-        key: row.key,
-        value: decodeValue(row.value),
-      })),
-    )
+    const tok = indexValueToken("value", val)
+    const line =
+      limit !== 0
+        ? `ixrec ${name} ${tok} ${limit}\r\n`
+        : `ixrec ${name} ${tok}\r\n`
+    return this.#send("ixrec", line, decodeIxRec)
   }
 
   // ---- writes ----
@@ -434,27 +472,23 @@ export class NteeClient {
     assertToken("key", key)
     const ttl = ttlArg(ttlMs)
     const v = toStorable(value)
-    const valueBuf = Buffer.isBuffer(v) ? v : Buffer.from(v)
     if (ix === undefined) {
       return ttl > 0
-        ? this.#send("putex", buildPutex(key, ttl, valueBuf))
-        : this.#send("put", buildPut(key, valueBuf))
+        ? this.#send("putex", buildPutex(key, ttl, v))
+        : this.#send("put", buildPut(key, v))
     }
     if (ix === null || typeof ix !== "object" || Array.isArray(ix)) {
       throw new TypeError(
         "nteedb: ix must be a plain object of {indexName: value}",
       )
     }
-    return this.#send(
-      "putx",
-      buildPutx(key, Buffer.from(JSON.stringify(ix)), valueBuf, ttl),
-    )
+    return this.#send("putx", buildPutx(key, JSON.stringify(ix), v, ttl))
   }
 
   /** Delete key. Resolves true whether or not the key existed. */
   delete(key) {
     assertToken("key", key)
-    return this.#cmd("del", [key])
+    return this.#send("del", `del ${key}\r\n`)
   }
 
   /** Atomically add delta (default 1) to the int64 counter at key; resolves
@@ -469,9 +503,9 @@ export class NteeClient {
     assertToken("key", key)
     assertSafeInt("delta", delta)
     const ttl = ttlArg(ttlMs)
-    const args = [key, String(delta)]
-    if (ttl > 0) args.push(String(ttl))
-    return this.#cmd("incr", args)
+    const line =
+      ttl > 0 ? `incr ${key} ${delta} ${ttl}\r\n` : `incr ${key} ${delta}\r\n`
+    return this.#send("incr", line)
   }
 
   /** Atomically subtract delta (default 1); incr with a negated delta. */
@@ -479,9 +513,9 @@ export class NteeClient {
     assertToken("key", key)
     assertSafeInt("delta", delta)
     const ttl = ttlArg(ttlMs)
-    const args = [key, String(delta)]
-    if (ttl > 0) args.push(String(ttl))
-    return this.#cmd("decr", args)
+    const line =
+      ttl > 0 ? `decr ${key} ${delta} ${ttl}\r\n` : `decr ${key} ${delta}\r\n`
+    return this.#send("decr", line)
   }
 
   /** Atomically add up to amount (>= 0) to the counter, clamped at max;
@@ -493,9 +527,11 @@ export class NteeClient {
     assertSafeInt("amount", amount)
     assertSafeInt("max", max)
     const ttl = ttlArg(ttlMs)
-    const args = [key, String(amount), String(max)]
-    if (ttl > 0) args.push(String(ttl))
-    return this.#cmd("topup", args)
+    const line =
+      ttl > 0
+        ? `topup ${key} ${amount} ${max} ${ttl}\r\n`
+        : `topup ${key} ${amount} ${max}\r\n`
+    return this.#send("topup", line)
   }
 
   /** Atomically subtract amount (>= 0) only if the result stays >= left;
@@ -506,21 +542,23 @@ export class NteeClient {
     assertSafeInt("amount", amount)
     assertSafeInt("left", left)
     const ttl = ttlArg(ttlMs)
-    const args = [key, String(amount), String(left)]
-    if (ttl > 0) args.push(String(ttl))
-    return this.#cmd("take", args)
+    const line =
+      ttl > 0
+        ? `take ${key} ${amount} ${left} ${ttl}\r\n`
+        : `take ${key} ${amount} ${left}\r\n`
+    return this.#send("take", line)
   }
 
   /** Delete every key strictly below cutoff; resolves to the count. */
   removeByPkLess(cutoff) {
     assertToken("cutoff", cutoff)
-    return this.#cmd("rml", [cutoff])
+    return this.#send("rml", `rml ${cutoff}\r\n`)
   }
 
   /** Delete every key strictly above cutoff; resolves to the count. */
   removeByPkGreater(cutoff) {
     assertToken("cutoff", cutoff)
-    return this.#cmd("rmg", [cutoff])
+    return this.#send("rmg", `rmg ${cutoff}\r\n`)
   }
 
   // ---- introspection ----
@@ -528,34 +566,34 @@ export class NteeClient {
   /** Server/store statistics: {records, mainBytes, liveBytes, blobBytes,
    * connections, totalConns, commands, autoCompacts, blobCompacts}. */
   stats() {
-    return this.#cmd("stats")
+    return this.#send("stats", "stats\r\n")
   }
 
   /** Index names dropped from the schema whose values still linger. */
   secIndexDropped() {
-    return this.#cmd("dropped")
+    return this.#send("dropped", "dropped\r\n")
   }
 
   /** Declared index names not yet back-filled over existing records. */
   secIndexProspective() {
-    return this.#cmd("prospective")
+    return this.#send("prospective", "prospective\r\n")
   }
 
   // ---- admin (requires the admin role; may take seconds — no timeout) ----
 
   /** Rewrite the main log dropping dead records. Admin only. */
   compact() {
-    return this.#cmd("compact")
+    return this.#send("compact", "compact\r\n")
   }
 
   /** Back-fill derived indexes over history, purge dropped ones. Admin only. */
   reindex() {
-    return this.#cmd("reindex")
+    return this.#send("reindex", "reindex\r\n")
   }
 
   /** Unconditional blob rewrite + compaction. Admin only. */
   relieve() {
-    return this.#cmd("relieve")
+    return this.#send("relieve", "relieve\r\n")
   }
 
   // ---- escape hatch ----
@@ -575,14 +613,12 @@ export class NteeClient {
       throw new TypeError("nteedb: command line must not contain newlines")
     }
     const word = line.trim().split(/\s+/)[0].toLowerCase()
-    return this.#send(word, Buffer.from(line + "\r\n"), (env) => env).catch(
-      (err) => {
-        if (err instanceof NteeServerError) {
-          return { ok: false, err: err.message }
-        }
-        throw err
-      },
-    )
+    return this.#send(word, line + "\r\n", identityEnv).catch((err) => {
+      if (err instanceof NteeServerError) {
+        return { ok: false, err: err.message }
+      }
+      throw err
+    })
   }
 }
 

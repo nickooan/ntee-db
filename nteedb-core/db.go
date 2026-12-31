@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -88,6 +89,8 @@ type DB struct {
 	curGen  int                // generation receiving new blob appends
 	pk      *pkIndex           // in-memory primary-key index
 	writes  int                // writes since the last hint rewrite
+	hintClean bool             // true when main.jsonl.hint matches live pk/sec state
+	dirty   bool               // true when writes or in-place counter patches need Close flush
 	closed  bool
 
 	// The compaction gate. While a Compact/Reindex rebuild is in flight,
@@ -259,16 +262,19 @@ func Open(opts Options) (*DB, error) {
 func (db *DB) load() error {
 	from := int64(0)
 	db.blobSizesKnown = true
+	hintOK := false
+	hasBlobSize := false
 	if info, err := os.Stat(db.mainPath); err == nil {
 		db.pk = newPkIndex()
-		covers, hasBlobSize, ok := scanIndexHint(db.hintPath, info.Size(), func(he indexHintLine) bool {
+		var covers int64
+		covers, hasBlobSize, hintOK = scanIndexHint(db.hintPath, info.Size(), func(he indexHintLine) bool {
 			db.pk.load(pkEntry{key: he.Key, off: he.Off, n: he.N, blobSize: he.BlobSize, ix: he.IX, exp: he.Exp})
 			if len(he.IX) > 0 {
 				db.insertSec(he.Key, he.IX)
 			}
 			return true
 		})
-		if ok {
+		if hintOK {
 			from = covers
 			db.blobSizesKnown = hasBlobSize
 		} else {
@@ -280,18 +286,24 @@ func (db *DB) load() error {
 			db.blobSizesKnown = true
 		}
 	}
-	return db.replayTail(from)
+	replayed, err := db.replayTail(from)
+	if err != nil {
+		return err
+	}
+	db.hintClean = hintOK && hasBlobSize && !replayed
+	return nil
 }
 
 // replayTail scans the main log from byte offset `from`, applying each record to
 // the index, then truncates any torn final line left by a crash mid-append.
+// It reports whether any records were replayed or a torn tail was truncated.
 //
 // A record whose blob ref points past the end of blobs.dat is treated the same
 // as a torn line: writes fsync the blob before appending the referencing main
 // record, so a dangling ref can only mean a power loss persisted main-log pages
 // that were never acknowledged durable — the record (and everything after it)
 // is part of the lost tail.
-func (db *DB) replayTail(from int64) error {
+func (db *DB) replayTail(from int64) (bool, error) {
 	blobSizes := map[int]int64{}
 	blobSizeOf := func(gen int) int64 {
 		if s, ok := blobSizes[gen]; ok {
@@ -304,10 +316,12 @@ func (db *DB) replayTail(from int64) error {
 		blobSizes[gen] = s
 		return s
 	}
-	end, err := scanMainLog(db.mainPath, from, func(r record, off int64, n int32) error {
+	replayed := false
+	end, err := scanMainLogMeta(db.mainPath, from, func(r record, off int64, n int32) error {
 		if r.Blob != nil && r.Blob.Off+int64(r.Blob.Size) > blobSizeOf(r.Blob.Gen) {
 			return errStopScan // dangling blob ref → start of the torn tail
 		}
+		replayed = true
 		if r.isTombstone() {
 			if prev, ok := db.pk.removeEntry(r.Key); ok && len(prev.ix) > 0 {
 				db.retractSecEntries(r.Key, prev.ix)
@@ -322,21 +336,22 @@ func (db *DB) replayTail(from int64) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return false, err
 	}
 	if info, statErr := os.Stat(db.mainPath); statErr == nil && end < info.Size() {
 		if err := os.Truncate(db.mainPath, end); err != nil {
-			return err
+			return false, err
 		}
+		replayed = true
 	}
-	return nil
+	return replayed, nil
 }
 
 // adoptSchema records the declared index set in meta.json and marks which
 // indexes are prospective (new/kind-changed on a store that already has records,
 // so not yet covering those older records). Schema changes are never rejected.
 func (db *DB) adoptSchema() error {
-	prior, _ := loadMeta(db.metaPath)
+	prior, priorOK := loadMeta(db.metaPath)
 	priorByName := make(map[string]metaIndex, len(prior.Indexes))
 	for _, mi := range prior.Indexes {
 		priorByName[mi.Name] = mi
@@ -374,6 +389,9 @@ func (db *DB) adoptSchema() error {
 		mi.Dropped = true
 		out = append(out, mi)
 	}
+	if priorOK && prior.Version == metaFormatVersion && slices.Equal(prior.Indexes, out) {
+		return nil // unchanged schema: avoid redundant temp file + fsync on Open
+	}
 	return writeMeta(db.metaPath, out)
 }
 
@@ -388,24 +406,33 @@ func (db *DB) adoptSchema() error {
 // briefly db.hintMu to serialize with the background hint writer.
 func (db *DB) writeHint() error {
 	db.hintGen.Add(1)
+	if err := db.writeHintCheckpoint(db.main, db.curBlobs(), db.pk, db.main.size, db.blobSizesKnown); err != nil {
+		return err
+	}
+	db.writes = 0
+	db.hintClean = true
+	db.dirty = false
+	return nil
+}
+
+// writeHintCheckpoint flushes blobs + main log and atomically writes the hint
+// file under db.hintMu. Safe to run outside db.mu when the compaction gate is
+// raised (readers run concurrently; writers are parked).
+func (db *DB) writeHintCheckpoint(main *mainLog, blobs *blobStore, pk *pkIndex, covers int64, hasBlobSize bool) error {
 	db.hintMu.Lock()
 	defer db.hintMu.Unlock()
 	// Flush blobs first: a main record may reference a blob, so the blob must be
 	// durable before the watermark declares that record covered. Only the
 	// current generation receives appends; older generations are immutable.
-	if bs := db.curBlobs(); bs != nil {
-		if err := bs.flush(); err != nil {
+	if blobs != nil {
+		if err := blobs.flush(); err != nil {
 			return err
 		}
 	}
-	if err := db.main.flush(); err != nil {
+	if err := main.flush(); err != nil {
 		return err
 	}
-	if err := writeIndexHintWithBlobs(db.hintPath, db.pk, db.main.size, db.blobSizesKnown); err != nil {
-		return err
-	}
-	db.writes = 0
-	return nil
+	return writeIndexHintWithBlobs(db.hintPath, pk, covers, hasBlobSize)
 }
 
 // hintSnapshot is a consistent view of everything the background hint writer
@@ -709,6 +736,8 @@ func (db *DB) deleteLocked(key string) error {
 		db.retractSecEntries(key, prev.ix)
 	}
 	db.writes++
+	db.hintClean = false
+	db.dirty = true
 	return nil
 }
 
@@ -926,9 +955,16 @@ func (db *DB) Close() error {
 
 	var err error
 	if db.main != nil {
-		// Write a final hint so the next boot is fast (this also flushes the log).
-		if e := db.writeHint(); e != nil {
-			err = e
+		if !db.hintClean {
+			// Write a final hint so the next boot is fast (this also flushes the log).
+			if e := db.writeHint(); e != nil {
+				err = e
+			}
+		} else if db.dirty {
+			// In-place counter patches keep the hint valid; only flush the log.
+			if e := db.main.flush(); e != nil {
+				err = e
+			}
 		}
 	}
 	if e := (mainHandles{log: db.main, reader: db.reader, patcher: db.patcher}).close(); e != nil && err == nil {

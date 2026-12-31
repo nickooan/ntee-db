@@ -191,6 +191,8 @@ func (db *DB) PutBatch(items []PutItem) error {
 	}
 
 	db.writes += len(items)
+	db.hintClean = false
+	db.dirty = true
 	db.maybeWriteHint()
 	return nil
 }
