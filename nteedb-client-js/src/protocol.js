@@ -69,14 +69,20 @@ export function decodeValue(parsed) {
  * count, empty values are inexpressible, and the value would count against
  * the 1 MiB line limit).
  */
-export function buildPut(key, valueBuf) {
-  const header = `put ${key} ${valueBuf.length}\r\n`
+export function buildPut(key, value) {
+  const isBuf = Buffer.isBuffer(value)
+  const valLen = isBuf ? value.length : Buffer.byteLength(value, "utf8")
+  const header = `put ${key} ${valLen}\r\n`
   const headerLen = Buffer.byteLength(header, "utf8")
-  const frame = Buffer.allocUnsafe(headerLen + valueBuf.length + 2)
+  const frame = Buffer.allocUnsafe(headerLen + valLen + 2)
   frame.write(header, 0, headerLen, "utf8")
-  valueBuf.copy(frame, headerLen)
-  frame[headerLen + valueBuf.length] = 13 // \r
-  frame[headerLen + valueBuf.length + 1] = 10 // \n
+  if (isBuf) {
+    value.copy(frame, headerLen)
+  } else if (valLen > 0) {
+    frame.write(value, headerLen, valLen, "utf8")
+  }
+  frame[headerLen + valLen] = 13 // \r
+  frame[headerLen + valLen + 1] = 10 // \n
   return frame
 }
 
@@ -87,20 +93,30 @@ export function buildPut(key, valueBuf) {
  *   <index-values JSON object>\r\n
  *   <value bytes>\r\n
  */
-export function buildPutx(key, ixBuf, valueBuf, ttlMs = 0) {
+export function buildPutx(key, ix, value, ttlMs = 0) {
+  const ixIsBuf = Buffer.isBuffer(ix)
+  const ixLen = ixIsBuf ? ix.length : Buffer.byteLength(ix, "utf8")
+  const valIsBuf = Buffer.isBuffer(value)
+  const valLen = valIsBuf ? value.length : Buffer.byteLength(value, "utf8")
   const ttl = ttlMs > 0 ? ` ${ttlMs}` : ""
-  const header = `putx ${key} ${ixBuf.length} ${valueBuf.length}${ttl}\r\n`
+  const header = `putx ${key} ${ixLen} ${valLen}${ttl}\r\n`
   const headerLen = Buffer.byteLength(header, "utf8")
-  const frame = Buffer.allocUnsafe(
-    headerLen + ixBuf.length + 2 + valueBuf.length + 2,
-  )
+  const frame = Buffer.allocUnsafe(headerLen + ixLen + 2 + valLen + 2)
   let off = frame.write(header, 0, headerLen, "utf8")
-  ixBuf.copy(frame, off)
-  off += ixBuf.length
+  if (ixIsBuf) {
+    ix.copy(frame, off)
+  } else if (ixLen > 0) {
+    frame.write(ix, off, ixLen, "utf8")
+  }
+  off += ixLen
   frame[off++] = 13
   frame[off++] = 10
-  valueBuf.copy(frame, off)
-  off += valueBuf.length
+  if (valIsBuf) {
+    value.copy(frame, off)
+  } else if (valLen > 0) {
+    frame.write(value, off, valLen, "utf8")
+  }
+  off += valLen
   frame[off++] = 13
   frame[off++] = 10
   return frame
@@ -113,14 +129,20 @@ export function buildPutx(key, ixBuf, valueBuf, ttlMs = 0) {
  *   putex <key> <ttlms> <nbytes>\r\n
  *   <value bytes>\r\n
  */
-export function buildPutex(key, ttlMs, valueBuf) {
-  const header = `putex ${key} ${ttlMs} ${valueBuf.length}\r\n`
+export function buildPutex(key, ttlMs, value) {
+  const isBuf = Buffer.isBuffer(value)
+  const valLen = isBuf ? value.length : Buffer.byteLength(value, "utf8")
+  const header = `putex ${key} ${ttlMs} ${valLen}\r\n`
   const headerLen = Buffer.byteLength(header, "utf8")
-  const frame = Buffer.allocUnsafe(headerLen + valueBuf.length + 2)
+  const frame = Buffer.allocUnsafe(headerLen + valLen + 2)
   frame.write(header, 0, headerLen, "utf8")
-  valueBuf.copy(frame, headerLen)
-  frame[headerLen + valueBuf.length] = 13
-  frame[headerLen + valueBuf.length + 1] = 10
+  if (isBuf) {
+    value.copy(frame, headerLen)
+  } else if (valLen > 0) {
+    frame.write(value, headerLen, valLen, "utf8")
+  }
+  frame[headerLen + valLen] = 13
+  frame[headerLen + valLen + 1] = 10
   return frame
 }
 

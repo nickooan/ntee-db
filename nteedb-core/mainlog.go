@@ -15,10 +15,12 @@ var errStopScan = errors.New("nteedb: stop scan")
 // mainLog is the append-only writer for main.jsonl — the store's main table and
 // source of truth (not an auxiliary action log). It tracks the file size so each
 // append can report the byte offset of the record it wrote without an extra stat.
+// All writes are serialized under db.mu, so buf is safely reused across appends.
 type mainLog struct {
 	f    *os.File
 	size int64
 	sync bool // fsync after every append
+	buf  []byte
 }
 
 // openMainLog opens (creating if necessary) the main log for appending.
@@ -114,15 +116,27 @@ func (l *mainLog) append(r record) (off int64, n int32, err error) {
 // even for huge batches.
 const batchWriteChunkBytes = 64 << 10
 
+// maxMainLogBuf caps the retained single-write marshaling buffer on mainLog so
+// an occasional huge record does not pin memory permanently.
+const maxMainLogBuf = 128 << 10
+
 // appendSync is append with an explicit per-write fsync decision: batch writers
 // pass false and issue one flush at the end of the batch instead.
 func (l *mainLog) appendSync(r record, sync bool) (off int64, n int32, err error) {
-	est := 33 + len(r.Key) + len(r.Value) + len(r.Text)
-	data, err := appendRecordJSON(make([]byte, 0, est), r)
+	est := 48 + len(r.Key) + len(r.Value) + len(r.Text)
+	if cap(l.buf) < est {
+		l.buf = make([]byte, 0, est)
+	}
+	data, err := appendRecordJSON(l.buf[:0], r)
 	if err != nil {
 		return 0, 0, err
 	}
 	data = append(data, '\n')
+	if cap(data) <= maxMainLogBuf {
+		l.buf = data[:0]
+	} else {
+		l.buf = nil
+	}
 	off = l.size
 	if _, err := l.f.Write(data); err != nil {
 		return 0, 0, err
@@ -154,6 +168,32 @@ func (l *mainLog) flush() error { return l.f.Sync() }
 // close closes the underlying file.
 func (l *mainLog) close() error { return l.f.Close() }
 
+// readLineScratch reads one '\n'-terminated line from r using ReadSlice on the
+// common path (zero allocation) and falling back to *scratch for lines longer
+// than r's buffer. The returned slice is valid until the next call.
+func readLineScratch(r *bufio.Reader, scratch *[]byte) ([]byte, error) {
+	frag, err := r.ReadSlice('\n')
+	if err == nil {
+		return frag, nil
+	}
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		return nil, err
+	}
+	buf := append((*scratch)[:0], frag...)
+	for {
+		frag, err = r.ReadSlice('\n')
+		buf = append(buf, frag...)
+		if err == nil {
+			*scratch = buf
+			return buf, nil
+		}
+		if !errors.Is(err, bufio.ErrBufferFull) {
+			*scratch = buf
+			return nil, err
+		}
+	}
+}
+
 // scanMainLog reads records from the log at path starting at byte offset `from`,
 // invoking fn for each complete, parseable record with its offset and total
 // byte length (including the trailing newline).
@@ -165,6 +205,17 @@ func (l *mainLog) close() error { return l.f.Close() }
 //
 // A missing file is not an error: goodEnd == from and fn is never called.
 func scanMainLog(path string, from int64, fn func(r record, off int64, n int32) error) (goodEnd int64, err error) {
+	return scanMainLogWith(path, from, false, fn)
+}
+
+// scanMainLogMeta is scanMainLog for index replay: it skips decoding inline
+// value payloads ("s"/"v") when lines are compact JSON, avoiding reflection
+// and value allocations on boot/recovery.
+func scanMainLogMeta(path string, from int64, fn func(r record, off int64, n int32) error) (goodEnd int64, err error) {
+	return scanMainLogWith(path, from, true, fn)
+}
+
+func scanMainLogWith(path string, from int64, metaOnly bool, fn func(r record, off int64, n int32) error) (goodEnd int64, err error) {
 	f, err := os.Open(path)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -178,9 +229,10 @@ func scanMainLog(path string, from int64, fn func(r record, off int64, n int32) 
 		return 0, err
 	}
 	r := bufio.NewReaderSize(f, 64<<10)
+	var scratch []byte
 	off := from
 	for {
-		line, rerr := r.ReadBytes('\n')
+		line, rerr := readLineScratch(r, &scratch)
 		if rerr == io.EOF {
 			// Any bytes here lack a trailing newline → torn tail; ignore them.
 			return off, nil
@@ -188,7 +240,17 @@ func scanMainLog(path string, from int64, fn func(r record, off int64, n int32) 
 		if rerr != nil {
 			return 0, rerr
 		}
-		rec, perr := unmarshalRecord(bytes.TrimSuffix(line, []byte{'\n'}))
+		trimmed := bytes.TrimSuffix(line, []byte{'\n'})
+		var rec record
+		var perr error
+		if metaOnly {
+			var ok bool
+			if rec, ok = parseRecordMetaFast(trimmed); !ok {
+				rec, perr = unmarshalRecord(trimmed)
+			}
+		} else {
+			rec, perr = unmarshalRecord(trimmed)
+		}
 		if perr != nil {
 			// Corrupt line → treat as the start of the torn tail.
 			return off, nil

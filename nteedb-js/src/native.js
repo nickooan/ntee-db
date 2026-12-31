@@ -103,10 +103,16 @@ export const fns = {
 }
 
 // readEnvelope parses the JSON envelope string, returning `result` or throwing `err`.
+// Fast-paths the constant envelopes returned by hot ops (put, delete, has, take,
+// secIndexHas, get miss) to skip V8 JSON.parse + object allocation.
 export function readEnvelope(s) {
   if (typeof s !== "string") {
     throw new Error(`nteedb: native call returned no envelope (got ${s})`)
   }
+  if (s === "{}") return undefined
+  if (s === '{"result":true}') return true
+  if (s === '{"result":false}') return false
+  if (s === '{"result":{"found":false}}') return { found: false }
   let env
   try {
     env = JSON.parse(s)

@@ -92,12 +92,13 @@ func jsonPathExtractor(path string, kind nteedb.ValueKind) func(string, []byte) 
 
 func findJSONPath(b []byte, segs []string) ([]byte, bool) {
 	cur := b
+	last := len(segs) - 1
 	for depth, want := range segs {
-		val, ok := findJSONObjectField(cur, want)
+		val, ok := findJSONObjectField(cur, want, depth == last)
 		if !ok {
 			return nil, false
 		}
-		if depth == len(segs)-1 {
+		if depth == last {
 			return val, true
 		}
 		cur = val
@@ -225,7 +226,7 @@ func skipJSONToken(b []byte, i int) (int, bool) {
 	}
 }
 
-func findJSONObjectField(b []byte, want string) ([]byte, bool) {
+func findJSONObjectField(b []byte, want string, leaf bool) ([]byte, bool) {
 	i := skipJSONWS(b, 0)
 	n := len(b)
 	if i >= n || b[i] != '{' {
@@ -257,6 +258,9 @@ func findJSONObjectField(b []byte, want string) ([]byte, bool) {
 			return nil, false
 		}
 		valStart := skipJSONWS(b, i+1)
+		if match && !leaf {
+			return b[valStart:], true
+		}
 		valEnd, ok := skipJSONToken(b, valStart)
 		if !ok {
 			return nil, false

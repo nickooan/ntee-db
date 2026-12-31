@@ -97,6 +97,8 @@ func (db *DB) removePkEntries(doomed []pkEntry) (int, error) {
 	// Force a hint rewrite so the trimmed state is the fast-boot snapshot and
 	// covers advances past the tombstones we just appended (also flushes main).
 	db.writes += len(doomed)
+	db.hintClean = false
+	db.dirty = true
 	if err := db.writeHint(); err != nil {
 		return 0, err
 	}

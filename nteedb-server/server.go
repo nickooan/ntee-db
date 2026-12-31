@@ -319,10 +319,14 @@ func (s *Server) logf(format string, args ...any) {
 	log.Printf(format, args...)
 }
 
-// connState is one client connection's session: auth status and granted role.
+// connState is one client connection's session: auth status, granted role, and
+// per-connection reusable buffers to avoid heap churn on every command.
 type connState struct {
-	authed bool
-	role   role
+	authed  bool
+	role    role
+	argsArr [8]string
+	dataBuf []byte
+	ixBuf   []byte
 }
 
 func (s *Server) handleConn(c net.Conn) {

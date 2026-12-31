@@ -41,8 +41,28 @@ function decodeJson(rec) {
 // Map the records read envelope (each row is a key plus the decodeJson value
 // fields) to { key, value } records. Absent keys yield a null value.
 function toRecords(recs) {
-  return (recs ?? []).map((rec) => ({ key: rec.key, value: decodeJson(rec) }))
+  if (!recs || recs.length === 0) return []
+  const n = recs.length
+  const out = new Array(n)
+  for (let i = 0; i < n; i++) {
+    const rec = recs[i]
+    out[i] = { key: rec.key, value: decodeJson(rec) }
+  }
+  return out
 }
+
+function decodeManyJson(res) {
+  if (!res || res.length === 0) return []
+  const n = res.length
+  const out = new Array(n)
+  for (let i = 0; i < n; i++) {
+    out[i] = decodeJson(res[i])
+  }
+  return out
+}
+
+const isTrue = (r) => r === true
+const orEmpty = (r) => r ?? []
 
 /**
  * NteeDB is an open handle to a store. Construct via NteeDB.open().
@@ -160,7 +180,7 @@ export class NteeDB {
     if (!Number.isSafeInteger(amount) || !Number.isSafeInteger(left))
       throw new TypeError("nteedb: amount and left must be safe integers")
     return callAsync(fns.take, this.#h, key, amount, left, ttlArg(ttlMs)).then(
-      (r) => r === true,
+      isTrue,
     )
   }
 
@@ -242,14 +262,14 @@ export class NteeDB {
   getMany(keys) {
     this.#assertOpen()
     return callAsync(fns.getManyJson, this.#h, JSON.stringify(keys)).then(
-      (res) => (res ?? []).map(decodeJson),
+      decodeManyJson,
     )
   }
 
   /** Whether key exists. Async — runs off the event loop; resolves to a boolean. */
   has(key) {
     this.#assertOpen()
-    return callAsync(fns.has, this.#h, key).then((r) => r === true)
+    return callAsync(fns.has, this.#h, key).then(isTrue)
   }
 
   /**
@@ -276,7 +296,7 @@ export class NteeDB {
    */
   prefixScan(prefix) {
     this.#assertOpen()
-    return callAsync(fns.prefixScan, this.#h, prefix).then((r) => r ?? [])
+    return callAsync(fns.prefixScan, this.#h, prefix).then(orEmpty)
   }
 
   /**
@@ -293,7 +313,7 @@ export class NteeDB {
       name,
       JSON.stringify(val),
       limit,
-    ).then((r) => r ?? [])
+    ).then(orEmpty)
   }
 
   /**
@@ -304,7 +324,7 @@ export class NteeDB {
   secIndexHas(name, val) {
     this.#assertOpen()
     return callAsync(fns.byIndexHas, this.#h, name, JSON.stringify(val)).then(
-      (r) => r === true,
+      isTrue,
     )
   }
 
@@ -318,7 +338,7 @@ export class NteeDB {
   secIndexPrefix(name, prefix, limit = 0) {
     this.#assertOpen()
     return callAsync(fns.byIndexPrefix, this.#h, name, prefix, limit).then(
-      (r) => r ?? [],
+      orEmpty,
     )
   }
 
@@ -334,19 +354,19 @@ export class NteeDB {
       name,
       JSON.stringify(lo),
       JSON.stringify(hi),
-    ).then((r) => r ?? [])
+    ).then(orEmpty)
   }
 
   /** Indexes lingering in records after a soft-drop (until Reindex). Async. */
   secIndexDropped() {
     this.#assertOpen()
-    return callAsync(fns.droppedIndexes, this.#h).then((r) => r ?? [])
+    return callAsync(fns.droppedIndexes, this.#h).then(orEmpty)
   }
 
   /** Indexes not yet back-filled over pre-existing records. Async. */
   secIndexProspective() {
     this.#assertOpen()
-    return callAsync(fns.prospectiveIndexes, this.#h).then((r) => r ?? [])
+    return callAsync(fns.prospectiveIndexes, this.#h).then(orEmpty)
   }
 
   /**
